@@ -109,6 +109,53 @@ if ! command -v systemctl >/dev/null 2>&1; then
 fi
 command -v systemctl >/dev/null 2>&1 || fail "systemctl is not available."
 
+timezone=""
+if command -v timedatectl >/dev/null 2>&1; then
+    timezone="$(timedatectl show --property=Timezone --value 2>/dev/null || true)"
+fi
+if [[ -z "$timezone" && -r /etc/timezone ]]; then
+    IFS= read -r timezone </etc/timezone || timezone=""
+fi
+if [[ -z "$timezone" && -e /etc/localtime ]]; then
+    resolved_timezone="$(readlink -f /etc/localtime 2>/dev/null || true)"
+    if [[ "$resolved_timezone" == */zoneinfo/* ]]; then
+        timezone="${resolved_timezone#*/zoneinfo/}"
+    fi
+fi
+case "${timezone,,}" in
+    asia/shanghai|asia/chongqing|asia/harbin|asia/urumqi|asia/hong_kong|asia/macau|asia/taipei|prc|roc)
+        default_language="zh"
+        ;;
+    *) default_language="en" ;;
+esac
+
+if [[ -r /dev/tty ]]; then
+    ui_language="$default_language"
+    if [[ "$default_language" == "zh" ]]; then
+        language_prompt='当前默认语言：简体中文'
+    else
+        language_prompt='Current default language: English'
+    fi
+    printf '%s\nChoose language / 选择语言:\n  1. 简体中文\n  2. English\n' "$language_prompt" >/dev/tty
+    printf 'Selection [1-2, Enter to accept default]: ' >/dev/tty
+    IFS= read -r language_choice </dev/tty || language_choice=""
+    if [[ -z "$language_choice" ]]; then
+        language_choice="$ui_language"
+    fi
+    case "$language_choice" in
+        1|zh|zh-CN|zh-cn) ui_language="zh" ;;
+        2|en|en-US|en-us) ui_language="en" ;;
+        *) fail "Choose 1 (简体中文) or 2 (English)." ;;
+    esac
+else
+    ui_language="${SUBLINK_LANG:-$default_language}"
+    case "$ui_language" in
+        1|zh|zh-CN|zh-cn) ui_language="zh" ;;
+        2|en|en-US|en-us) ui_language="en" ;;
+        *) fail "SUBLINK_LANG must be 'zh' or 'en'." ;;
+    esac
+fi
+
 install_method="${SUBLINK_INSTALL_METHOD:-}"
 if [[ -z "$install_method" ]]; then
     if [[ -r /dev/tty ]]; then
@@ -242,6 +289,12 @@ if [[ ! -e "$INSTALL_DIR/.env" ]]; then
     fi
 fi
 chmod 0600 "$INSTALL_DIR/.env"
+if grep -q '^SUBLINK_LANG=' "$INSTALL_DIR/.env"; then
+    sed -i "s/^SUBLINK_LANG=.*/SUBLINK_LANG=$ui_language/" "$INSTALL_DIR/.env"
+else
+    printf '\nSUBLINK_LANG=%s\n' "$ui_language" >>"$INSTALL_DIR/.env"
+fi
+chmod 0600 "$INSTALL_DIR/.env"
 
 timestamp="$(date +%Y%m%d%H%M%S)"
 had_binary=false
@@ -288,6 +341,7 @@ EOF
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME" >/dev/null
+service_start_time="$(date --iso-8601=seconds)"
 if ! systemctl restart "$SERVICE_NAME"; then
     printf 'Service failed to start; restoring the previous installation.\n' >&2
     if [[ "$had_binary" == true ]]; then
@@ -319,10 +373,18 @@ if [[ -z "$allowed_client_ips" ]]; then
 fi
 
 if command -v journalctl >/dev/null 2>&1; then
-    initial_credentials="$(journalctl -u "$SERVICE_NAME" --since '2 minutes ago' --no-pager 2>/dev/null | grep -F '已创建初始管理员账号' || true)"
+    initial_credentials="$(journalctl -u "$SERVICE_NAME" --since "$service_start_time" -o cat --no-pager 2>/dev/null | grep -F '已创建初始管理员账号' || true)"
     if [[ -n "$initial_credentials" ]]; then
-        printf '\nInitial administrator credentials (store them securely):\n%s\n' "$initial_credentials"
+        if [[ "$ui_language" == "zh" ]]; then
+            printf '\n初始管理员凭据（请妥善保存）：\n%s\n' "$initial_credentials"
+        else
+            printf '\nInitial administrator credentials (store them securely):\n%s\n' "$initial_credentials"
+        fi
     else
-        printf 'If this is the first startup, retrieve the generated admin password with: journalctl -u %s -n 100 --no-pager\n' "$SERVICE_NAME"
+        if [[ "$ui_language" == "zh" ]]; then
+            printf '未在本次启动日志中发现初始密码。首次启动时可用以下命令查看：journalctl -u %s -n 100 --no-pager\n' "$SERVICE_NAME"
+        else
+            printf 'If this is the first startup, retrieve the generated admin password with: journalctl -u %s -n 100 --no-pager\n' "$SERVICE_NAME"
+        fi
     fi
 fi
