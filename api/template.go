@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 )
@@ -19,36 +20,35 @@ type Temp struct {
 // 定义允许操作的基础目录
 
 var baseTemplateDir string
+var templateDirOnce sync.Once
+var templateDirErr error
 
-func init() {
-	// === 修改点开始 ===
-	// 获取当前工作目录 (Current Working Directory)
-	// 当您在项目根目录运行 `go run main.go` 时，这将是项目根目录
-	cwd, err := os.Getwd()
-	if err != nil {
-		log.Fatalf("无法获取当前工作目录: %v", err)
-	}
-
-	// 将 "template" 路径解析为相对于当前工作目录的绝对路径
-	absPath, err := filepath.Abs(filepath.Join(cwd, "template"))
-	if err != nil {
-		log.Fatalf("无法解析 template 目录的绝对路径: %v", err)
-	}
-	baseTemplateDir = absPath
-	log.Printf("基础模板目录已初始化为: %s (基于当前工作目录)", baseTemplateDir)
-	// === 修改点结束 ===
-
-	// 确保基础模板目录存在，如果不存在则创建
-	if _, err := os.Stat(baseTemplateDir); os.IsNotExist(err) {
-		if err := os.MkdirAll(baseTemplateDir, 0755); err != nil {
-			log.Fatalf("无法创建基础模板目录 %s: %v", baseTemplateDir, err)
+func ensureTemplateDir() error {
+	templateDirOnce.Do(func() {
+		cwd, err := os.Getwd()
+		if err != nil {
+			templateDirErr = err
+			return
 		}
-		log.Printf("已创建基础模板目录: %s", baseTemplateDir)
-	}
+		baseTemplateDir, err = filepath.Abs(filepath.Join(cwd, "template"))
+		if err != nil {
+			templateDirErr = err
+			return
+		}
+		if err := os.MkdirAll(baseTemplateDir, 0755); err != nil {
+			templateDirErr = err
+			return
+		}
+		log.Printf("基础模板目录已初始化为: %s (基于当前工作目录)", baseTemplateDir)
+	})
+	return templateDirErr
 }
 
 // safeFilename 生成安全的文件路径，防止目录遍历
 func safeFilePath(filename string) (string, error) {
+	if err := ensureTemplateDir(); err != nil {
+		return "", err
+	}
 	// 1. 清理用户提供的文件名，移除冗余的 "." 和 ".." 等。
 	cleanFilename := filepath.Clean(filename)
 
@@ -104,7 +104,11 @@ func safeFilePath(filename string) (string, error) {
 }
 
 func GetTempS(c *gin.Context) {
-	// 由于 init() 函数已经确保了 baseTemplateDir 的存在，这里无需再次检查和创建。
+	if err := ensureTemplateDir(); err != nil {
+		log.Printf("初始化模板目录失败: %v", err)
+		c.JSON(500, gin.H{"msg": "服务器错误：无法初始化模板目录"})
+		return
+	}
 	files, err := os.ReadDir(baseTemplateDir)
 	if err != nil {
 		log.Printf("读取模板目录失败: %v", err)
@@ -253,6 +257,11 @@ func UpdateTemp(c *gin.Context) {
 	})
 }
 func AddTemp(c *gin.Context) {
+	if err := ensureTemplateDir(); err != nil {
+		log.Printf("初始化模板目录失败: %v", err)
+		c.JSON(500, gin.H{"msg": "服务器错误：无法初始化模板目录"})
+		return
+	}
 	filename := c.PostForm("filename")
 	text := c.PostForm("text")
 
@@ -261,17 +270,6 @@ func AddTemp(c *gin.Context) {
 			"msg": "文件名或内容不能为空",
 		})
 		return
-	}
-
-	// 确保模板目录存在
-	if _, err := os.Stat(baseTemplateDir); os.IsNotExist(err) {
-		if err := os.MkdirAll(baseTemplateDir, 0755); err != nil {
-			log.Println("创建模板目录失败:", err)
-			c.JSON(500, gin.H{
-				"msg": "服务器错误：无法创建模板目录",
-			})
-			return
-		}
 	}
 
 	// 获取安全的文件路径

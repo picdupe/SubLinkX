@@ -65,6 +65,8 @@ func initSqlite(createInitialAdmin bool) error {
 		return fmt.Errorf("read initial admin user: %w", err)
 	}
 	isInitialized = true
-	log.Println("数据库初始化成功")
+	if createInitialAdmin {
+		log.Println("数据库初始化成功")
+	}
 	return nil
 }
