@@ -1,64 +1,328 @@
-#!/bin/bash
-# 检查用户是否为root
-if [ "$(id -u)" != "0" ]; then
-    echo -e "${RED}该脚本必须以root身份运行。${NC}"
-    exit 1
-fi
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-# 创建一个程序目录
 INSTALL_DIR="/usr/local/bin/sublink"
+SERVICE_NAME="sublink"
+SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+MENU_PATH="/usr/bin/sublink"
+REPO_URL="${SUBLINK_REPO_URL:-https://github.com/picdupe/SubLinkX.git}"
+BRANCH="${SUBLINK_BRANCH:-main}"
+RELEASE_REPO="${SUBLINK_RELEASE_REPO:-picdupe/SubLinkX}"
 
-if [ ! -d "$INSTALL_DIR" ]; then
-    mkdir -p "$INSTALL_DIR"
-fi
-
-# 获取最新的发行版标签
-latest_release=$(curl --silent "https://api.github.com/repos/gooaclok819/sublinkX/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-echo "最新版本: $latest_release"
-
-# 检测机器类型
-machine_type=$(uname -m)
-
-if [ "$machine_type" = "x86_64" ]; then
-    file_name="sublink_amd64"
-elif [ "$machine_type" = "aarch64" ]; then
-    file_name="sublink_arm64"
-else
-    echo "不支持的机器类型: $machine_type"
+fail() {
+    printf 'Error: %s\n' "$*" >&2
     exit 1
+}
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    fail "Run this installer as root (for example: curl ... | sudo bash)."
 fi
 
-# 下载文件
-cd ~
-curl -LO "https://github.com/gooaclok819/sublinkX/releases/download/$latest_release/$file_name"
+package_manager=""
+if command -v apt-get >/dev/null 2>&1; then
+    package_manager="apt"
+elif command -v dnf >/dev/null 2>&1; then
+    package_manager="dnf"
+elif command -v yum >/dev/null 2>&1; then
+    package_manager="yum"
+elif command -v zypper >/dev/null 2>&1; then
+    package_manager="zypper"
+fi
 
-# 设置文件为可执行
-chmod +x $file_name
+install_packages() {
+    local package
+    local mapped_package
+    local -a packages=()
 
-# 移动文件到指定目录
-mv $file_name "$INSTALL_DIR/sublink"
+    if [[ -z "$package_manager" ]]; then
+        printf 'No supported package manager found; cannot install: %s\n' "$*" >&2
+        return 1
+    fi
 
-# 创建systemctl服务
-echo "[Unit]
-Description=Sublink Service
+    for package in "$@"; do
+        mapped_package="$package"
+        case "$package" in
+          go)
+            case "$package_manager" in
+                apt) mapped_package="golang-go" ;;
+                dnf|yum) mapped_package="golang" ;;
+            esac
+            ;;
+          awk) mapped_package="gawk" ;;
+          systemctl) mapped_package="systemd" ;;
+        esac
+        packages+=("$mapped_package")
+    done
+
+    case "$package_manager" in
+        apt)
+            DEBIAN_FRONTEND=noninteractive apt-get update || return 1
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}" || return 1
+            ;;
+        dnf) dnf install -y "${packages[@]}" || return 1 ;;
+        yum) yum install -y "${packages[@]}" || return 1 ;;
+        zypper) zypper --non-interactive install "${packages[@]}" || return 1 ;;
+    esac
+}
+
+if [[ ! -d /run/systemd/system ]]; then
+    fail "A running systemd service manager is required."
+fi
+
+ensure_tools() {
+    local command_name
+    local package
+    local missing=false
+    local -a packages=()
+
+    for command_name in "$@"; do
+        if command -v "$command_name" >/dev/null 2>&1; then
+            continue
+        fi
+        missing=true
+        case "$command_name" in
+            sha256sum|install|head|tail|tr|sort|cut|date|cp|chmod|mkdir|rm) package="coreutils" ;;
+            *) package="$command_name" ;;
+        esac
+        case " ${packages[*]} " in
+            *" $package "*) ;;
+            *) packages+=("$package") ;;
+        esac
+    done
+
+    if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt ]]; then
+        packages+=(ca-certificates)
+        missing=true
+    fi
+
+    if [[ "$missing" == true ]]; then
+        install_packages "${packages[@]}" || fail "Unable to install required tools: ${packages[*]}"
+    fi
+
+    for command_name in "$@"; do
+        command -v "$command_name" >/dev/null 2>&1 || fail "Required tool is unavailable: $command_name"
+    done
+}
+
+if ! command -v systemctl >/dev/null 2>&1; then
+    install_packages systemd || fail "Unable to install systemd tools."
+fi
+command -v systemctl >/dev/null 2>&1 || fail "systemctl is not available."
+
+install_method="${SUBLINK_INSTALL_METHOD:-}"
+if [[ -z "$install_method" ]]; then
+    if [[ -r /dev/tty ]]; then
+        printf 'Choose installation method:\n  1. Build from source\n  2. Install prebuilt release\n' >/dev/tty
+        printf 'Selection [1-2]: ' >/dev/tty
+        IFS= read -r install_method </dev/tty || install_method=""
+    else
+        fail "Set SUBLINK_INSTALL_METHOD to 'source' or 'prebuilt' for non-interactive installation."
+    fi
+fi
+
+case "$(uname -m)" in
+    x86_64|amd64) go_arch="amd64" ;;
+    aarch64|arm64) go_arch="arm64" ;;
+    *) fail "Unsupported CPU architecture: $(uname -m)" ;;
+esac
+
+case "$install_method" in
+    1|source)
+        install_method="source"
+        ;;
+    2|prebuilt)
+        install_method="prebuilt"
+        ;;
+    *) fail "Choose '1'/'source' or '2'/'prebuilt'." ;;
+esac
+
+tmp_dir="$(mktemp -d)"
+cleanup() {
+    rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+
+if [[ "$install_method" == "source" ]]; then
+    ensure_tools install curl tar git sed grep awk head tail tr sort cut date cp chmod mkdir rm
+else
+    ensure_tools install curl tar sha256sum sed grep head tail tr cut date cp chmod mkdir rm
+fi
+
+find_usable_go() {
+    local candidate
+    local version
+    local -a candidates=()
+
+    if command -v go >/dev/null 2>&1; then
+        candidates+=("$(command -v go)")
+    fi
+    for candidate in /opt/sublink-go-*/bin/go; do
+        [[ -x "$candidate" ]] && candidates+=("$candidate")
+    done
+
+    for candidate in "${candidates[@]}"; do
+        version="$("$candidate" version 2>/dev/null | awk '{print $3}' | sed 's/^go//')"
+        if [[ -n "$version" && "$(printf '%s\n' "1.22" "$version" | sort -V | head -n1)" == "1.22" ]]; then
+            GO_BIN="$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+install_go_toolchain() {
+    local go_version
+    local go_archive
+    local go_root
+
+    go_version="$(curl -fsSL 'https://go.dev/dl/?mode=json' | sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"go([^"]+)".*/\1/p' | head -n1)" || fail "Unable to get the latest Go version."
+    [[ -n "$go_version" ]] || fail "Unable to parse the latest Go version."
+    go_archive="go${go_version}.linux-${go_arch}.tar.gz"
+    go_root="/opt/sublink-go-${go_version}"
+    printf 'Downloading Go %s...\n' "$go_version"
+    curl -fL "https://go.dev/dl/${go_archive}" -o "$tmp_dir/$go_archive" || fail "Unable to download Go ${go_version}."
+    mkdir -p "$go_root"
+    tar -xzf "$tmp_dir/$go_archive" -C "$go_root" --strip-components=1 || fail "Unable to install Go ${go_version}."
+    GO_BIN="$go_root/bin/go"
+}
+
+if [[ "$install_method" == "source" ]] && ! find_usable_go; then
+    install_packages go || true
+    if ! find_usable_go; then
+        install_go_toolchain
+        find_usable_go || fail "Installed Go toolchain is not usable."
+    fi
+fi
+
+if [[ "$install_method" == "source" ]]; then
+    printf 'Cloning %s (%s)...\n' "$REPO_URL" "$BRANCH"
+    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$tmp_dir/source" || fail "Unable to clone the project source."
+
+    printf 'Building SubLinkX for linux/%s...\n' "$go_arch"
+    (
+        cd "$tmp_dir/source"
+        CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" "$GO_BIN" build -ldflags='-w -s' -o "$tmp_dir/sublink" .
+    ) || fail "Build failed. Check Go module access and build output above."
+    script_source="$tmp_dir/source"
+else
+    printf 'Using the latest prebuilt release from %s.\n' "$RELEASE_REPO"
+    asset="sublink-linux-${go_arch}.tar.gz"
+    release_api="https://api.github.com/repos/${RELEASE_REPO}/releases/latest"
+    release_tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$release_api" | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)" || fail "Unable to find the latest release."
+    [[ -n "$release_tag" ]] || fail "No published release found. Publish a version tag or choose source installation."
+
+    asset_base="https://github.com/${RELEASE_REPO}/releases/download/${release_tag}/${asset}"
+    printf 'Downloading prebuilt SubLinkX %s for linux/%s...\n' "$release_tag" "$go_arch"
+    curl -fL "$asset_base" -o "$tmp_dir/$asset" || fail "Prebuilt asset not found: ${asset}"
+    curl -fL "${asset_base}.sha256" -o "$tmp_dir/${asset}.sha256" || fail "Prebuilt checksum not found."
+    (cd "$tmp_dir" && sha256sum -c "${asset}.sha256") || fail "Prebuilt package checksum verification failed."
+
+    mkdir -p "$tmp_dir/prebuilt"
+    tar -xzf "$tmp_dir/$asset" -C "$tmp_dir/prebuilt" || fail "Unable to extract the prebuilt package."
+    install -m 0755 "$tmp_dir/prebuilt/sublink" "$tmp_dir/sublink"
+    script_source="$tmp_dir/prebuilt"
+fi
+
+[[ -s "$tmp_dir/sublink" ]] || fail "Installation package does not contain the SubLinkX executable."
+
+mkdir -p "$INSTALL_DIR/db" "$INSTALL_DIR/logs" "$INSTALL_DIR/template"
+install -m 0755 "$script_source/menu.sh" "$INSTALL_DIR/menu.sh"
+install -m 0755 "$script_source/install.sh" "$INSTALL_DIR/install.sh"
+
+if [[ ! -e "$INSTALL_DIR/.env" ]]; then
+    install -m 0600 /dev/null "$INSTALL_DIR/.env"
+    if [[ -r /dev/tty ]]; then
+        printf 'Allowed client IPs/CIDRs (comma-separated; leave blank for loopback only): ' >/dev/tty
+        IFS= read -r allowed_client_ips </dev/tty || allowed_client_ips=""
+        if [[ -n "$allowed_client_ips" ]]; then
+            printf 'ALLOWED_CLIENT_IPS=%s\n' "$allowed_client_ips" >"$INSTALL_DIR/.env"
+        fi
+    else
+        printf 'ALLOWED_CLIENT_IPS is unset; remote clients will be blocked until you configure %s/.env.\n' "$INSTALL_DIR" >&2
+    fi
+fi
+chmod 0600 "$INSTALL_DIR/.env"
+
+timestamp="$(date +%Y%m%d%H%M%S)"
+had_binary=false
+had_service=false
+if [[ -f "$INSTALL_DIR/sublink" ]]; then
+    cp -p "$INSTALL_DIR/sublink" "$tmp_dir/previous-sublink"
+    had_binary=true
+fi
+if [[ -f "$SERVICE_FILE" ]]; then
+    cp -p "$SERVICE_FILE" "$tmp_dir/previous-service"
+    had_service=true
+fi
+
+if systemctl is-active --quiet "$SERVICE_NAME"; then
+    systemctl stop "$SERVICE_NAME"
+fi
+
+if [[ "$had_binary" == true ]]; then
+    cp -p "$INSTALL_DIR/sublink" "$INSTALL_DIR/sublink.bak.${timestamp}"
+fi
+if [[ -e "$MENU_PATH" ]] && ! grep -Fq 'SubLinkX service manager' "$MENU_PATH"; then
+    cp -p "$MENU_PATH" "${MENU_PATH}.bak.${timestamp}"
+fi
+install -m 0755 "$INSTALL_DIR/menu.sh" "$MENU_PATH"
+install -m 0755 "$tmp_dir/sublink" "$INSTALL_DIR/sublink"
+
+cat >"$SERVICE_FILE" <<EOF
+[Unit]
+Description=SubLinkX Service
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-ExecStart=$INSTALL_DIR/sublink
+Type=simple
 WorkingDirectory=$INSTALL_DIR
+EnvironmentFile=-$INSTALL_DIR/.env
+ExecStart=$INSTALL_DIR/sublink
+Restart=on-failure
+RestartSec=5
+
 [Install]
-WantedBy=multi-user.target" | tee /etc/systemd/system/sublink.service
+WantedBy=multi-user.target
+EOF
 
-# 重新加载systemd守护进程
 systemctl daemon-reload
+systemctl enable "$SERVICE_NAME" >/dev/null
+if ! systemctl restart "$SERVICE_NAME"; then
+    printf 'Service failed to start; restoring the previous installation.\n' >&2
+    if [[ "$had_binary" == true ]]; then
+        install -m 0755 "$tmp_dir/previous-sublink" "$INSTALL_DIR/sublink"
+    else
+        rm -f "$INSTALL_DIR/sublink"
+    fi
+    if [[ "$had_service" == true ]]; then
+        cp -p "$tmp_dir/previous-service" "$SERVICE_FILE"
+    else
+        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+        rm -f "$SERVICE_FILE"
+    fi
+    systemctl daemon-reload
+    if [[ "$had_service" == true ]]; then
+        systemctl restart "$SERVICE_NAME" || true
+    fi
+    fail "SubLinkX did not start. See: journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
+fi
 
-# 启动并启用服务
-systemctl start sublink
-systemctl enable sublink
-echo "服务已启动并已设置为开机启动"
-echo "默认账号admin密码123456 默认端口8000"
-echo "安装完成已经启动输入sublink可以呼出菜单"
+printf '\nSubLinkX is installed and running.\n'
+printf 'Panel: http://<server-ip>:8000 (default; configured in db/config.yaml)\n'
+printf 'Service status: systemctl status %s\n' "$SERVICE_NAME"
+printf 'Service logs: journalctl -u %s -f\n' "$SERVICE_NAME"
+printf 'Installation directory: %s\n' "$INSTALL_DIR"
+allowed_client_ips="$(sed -nE 's/^[[:space:]]*ALLOWED_CLIENT_IPS[[:space:]]*=[[:space:]]*(.*)$/\1/p' "$INSTALL_DIR/.env" | tail -n1 | tr -d '[:space:]' | sed "s/[\"']//g")"
+if [[ -z "$allowed_client_ips" ]]; then
+    printf 'ALLOWED_CLIENT_IPS is empty; only loopback clients can access the panel.\n'
+fi
 
-
-# 下载menu.sh并设置权限
-curl -o /usr/bin/sublink -H "Cache-Control: no-cache" -H "Pragma: no-cache" https://raw.githubusercontent.com/gooaclok819/sublinkX/main/menu.sh
-chmod 755 "/usr/bin/sublink"
+if command -v journalctl >/dev/null 2>&1; then
+    initial_credentials="$(journalctl -u "$SERVICE_NAME" --since '2 minutes ago' --no-pager 2>/dev/null | grep -F '已创建初始管理员账号' || true)"
+    if [[ -n "$initial_credentials" ]]; then
+        printf '\nInitial administrator credentials (store them securely):\n%s\n' "$initial_credentials"
+    else
+        printf 'If this is the first startup, retrieve the generated admin password with: journalctl -u %s -n 100 --no-pager\n' "$SERVICE_NAME"
+    fi
+fi
