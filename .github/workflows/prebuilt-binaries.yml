@@ -1,0 +1,66 @@
+name: Prebuilt Linux Binaries
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build linux/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [amd64, arm64]
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="sublink-linux-${{ matrix.goarch }}.tar.gz"
+          package_dir="package-${{ matrix.goarch }}"
+          mkdir -p "$package_dir" release
+          CGO_ENABLED=0 GOOS=linux GOARCH="${{ matrix.goarch }}" go build -trimpath -ldflags='-s -w' -o "$package_dir/sublink" .
+          install -m 0755 install.sh menu.sh "$package_dir/"
+          tar -czf "$GITHUB_WORKSPACE/release/$asset" -C "$package_dir" sublink install.sh menu.sh
+          (cd release && sha256sum "$asset" > "$asset.sha256")
+
+      - name: Upload release package
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-linux-${{ matrix.goarch }}
+          path: release/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release assets
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilt-linux-*
+          path: release
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
