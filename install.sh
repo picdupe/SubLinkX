@@ -137,6 +137,12 @@ case "${timezone,,}" in
     *) default_language="en" ;;
 esac
 
+read_install_setting() {
+    local key="$1"
+    [[ -r "$INSTALL_DIR/.env" ]] || return 0
+    sed -n "s/^${key}=//p" "$INSTALL_DIR/.env" | tail -n1 | tr -d '\r"'
+}
+
 say() {
     local chinese="$1"
     local english="$2"
@@ -148,8 +154,29 @@ say() {
     fi
 }
 
-if [[ -r /dev/tty ]]; then
+update_mode="${SUBLINK_UPDATE:-0}"
+stored_language="$(read_install_setting SUBLINK_LANG | tr '[:upper:]' '[:lower:]')"
+stored_install_method="$(read_install_setting SUBLINK_INSTALL_METHOD | tr '[:upper:]' '[:lower:]')"
+reuse_install_settings=false
+
+if [[ "$update_mode" == "1" && ( "$stored_install_method" == "source" || "$stored_install_method" == "prebuilt" ) ]]; then
+    reuse_install_settings=true
+    case "$stored_language" in
+        zh|zh-cn) ui_language="zh" ;;
+        en|en-us) ui_language="en" ;;
+        *) ui_language="$default_language" ;;
+    esac
+else
     ui_language="$default_language"
+    if [[ "$update_mode" == "1" ]]; then
+        case "$stored_language" in
+            zh|zh-cn) default_language="zh"; ui_language="zh" ;;
+            en|en-us) default_language="en"; ui_language="en" ;;
+        esac
+    fi
+fi
+
+if [[ "$reuse_install_settings" != true && -r /dev/tty ]]; then
     if [[ "$default_language" == "zh" ]]; then
         language_prompt='当前默认语言：简体中文'
     else
@@ -166,7 +193,7 @@ if [[ -r /dev/tty ]]; then
         2|zh|zh-CN|zh-cn) ui_language="zh" ;;
         *) fail "$(say '请输入 1（简体中文）或 2（English）。' 'Choose 1 (Simplified Chinese) or 2 (English).')" ;;
     esac
-else
+elif [[ "$reuse_install_settings" != true ]]; then
     ui_language="${SUBLINK_LANG:-$default_language}"
     case "$ui_language" in
         1|zh|zh-CN|zh-cn) ui_language="zh" ;;
@@ -175,8 +202,12 @@ else
     esac
 fi
 
-install_method="${SUBLINK_INSTALL_METHOD:-}"
-if [[ -z "$install_method" ]]; then
+if [[ "$reuse_install_settings" == true ]]; then
+    install_method="$stored_install_method"
+else
+    install_method="${SUBLINK_INSTALL_METHOD:-}"
+fi
+if [[ "$reuse_install_settings" != true && -z "$install_method" ]]; then
     if [[ -r /dev/tty ]]; then
         say '请选择安装方式：\n  1. 从源码编译\n  2. 安装预构建包\n' 'Choose installation method:\n  1. Build from source\n  2. Install prebuilt release\n' >/dev/tty
         say '请输入选项 [1-2]：' 'Selection [1-2]: ' >/dev/tty
@@ -573,6 +604,11 @@ if grep -q '^SUBLINK_LANG=' "$env_file_tmp"; then
     sed -i "s/^SUBLINK_LANG=.*/SUBLINK_LANG=$ui_language/" "$env_file_tmp"
 else
     printf '\nSUBLINK_LANG=%s\n' "$ui_language" >>"$env_file_tmp"
+fi
+if grep -q '^SUBLINK_INSTALL_METHOD=' "$env_file_tmp"; then
+    sed -i "s/^SUBLINK_INSTALL_METHOD=.*/SUBLINK_INSTALL_METHOD=$install_method/" "$env_file_tmp"
+else
+    printf 'SUBLINK_INSTALL_METHOD=%s\n' "$install_method" >>"$env_file_tmp"
 fi
 chmod 0600 "$env_file_tmp"
 mv -fT -- "$env_file_tmp" "$env_destination"

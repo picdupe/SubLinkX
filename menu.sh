@@ -5,6 +5,7 @@ INSTALL_DIR="/usr/local/bin/sublink"
 SERVICE_NAME="sublink"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 BIN="$INSTALL_DIR/sublink"
+MENU_PATH="/usr/bin/sublink"
 
 ui_language="$(sed -n 's/^SUBLINK_LANG=//p' "$INSTALL_DIR/.env" 2>/dev/null | tail -n1 | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
 case "$ui_language" in
@@ -292,8 +293,8 @@ while true; do
     say '4. 查看服务状态\n' '4. Service status\n'
     say '5. 查看最近日志\n' '5. View recent service logs\n'
     say '6. 查看数据目录\n' '6. Show data locations\n'
-    say '7. 更新或重新安装\n' '7. Update or reinstall\n'
-    say '8. 修改配置\n' '8. Configure settings\n'
+    say '7. 修改配置\n' '7. Configure settings\n'
+    say '8. 更新\n' '8. Update\n'
     say '9. 卸载\n' '9. Uninstall\n'
     read -r -p "$(say '请输入选项：' 'Choose an option: ')" option || exit 0
 
@@ -309,14 +310,16 @@ while true; do
             say '环境配置：%s/.env\n' 'Environment: %s/.env\n' "$INSTALL_DIR"
             say '日志：journalctl -u %s\n' 'Logs: journalctl -u %s\n' "$SERVICE_NAME"
             ;;
-        7)
+        7) configure_menu ;;
+        8)
             if [[ ! -x "$INSTALL_DIR/install.sh" ]]; then
                 say '未找到安装脚本：%s/install.sh\n' 'Installer not found: %s/install.sh\n' "$INSTALL_DIR" >&2
+            elif SUBLINK_UPDATE=1 bash "$INSTALL_DIR/install.sh"; then
+                exec "$MENU_PATH"
             else
-                bash "$INSTALL_DIR/install.sh"
+                :
             fi
             ;;
-        8) configure_menu ;;
         9)
             read -r -p "$(say '确认卸载 SubLinkX？（y/N）：' 'Uninstall SubLinkX? (y/N): ')" confirm
             if [[ "$confirm" =~ ^[Yy]$ ]]; then
