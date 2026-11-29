@@ -50,6 +50,14 @@ install_packages() {
             ;;
           awk) mapped_package="gawk" ;;
           systemctl|journalctl) mapped_package="systemd" ;;
+          flock) mapped_package="util-linux" ;;
+          ip)
+            case "$package_manager" in
+                apt) mapped_package="iproute2" ;;
+                dnf|yum) mapped_package="iproute" ;;
+                zypper) mapped_package="iproute2" ;;
+            esac
+            ;;
         esac
         packages+=("$mapped_package")
     done
@@ -81,7 +89,7 @@ ensure_tools() {
         fi
         missing=true
         case "$command_name" in
-            sha256sum|install|head|tail|tr|sort|cut|date|cp|chmod|mkdir|rm|sleep) package="coreutils" ;;
+            sha256sum|install|head|tail|tr|sort|cut|date|cp|chmod|mkdir|rm|sleep|mktemp|mv|cat|readlink) package="coreutils" ;;
             *) package="$command_name" ;;
         esac
         case " ${packages[*]} " in
@@ -194,17 +202,156 @@ case "$install_method" in
     *) fail "$(say '请选择 1/source 或 2/prebuilt。' 'Choose 1/source or 2/prebuilt.')" ;;
 esac
 
-tmp_dir="$(mktemp -d)"
-cleanup() {
-    rm -rf "$tmp_dir"
+ensure_tools mktemp
+mkdir -p "$INSTALL_DIR" || fail "$(say '无法创建安装目录：%s' 'Unable to create installation directory: %s' "$INSTALL_DIR")"
+tmp_dir="$(mktemp -d "$INSTALL_DIR/.install.XXXXXX")"
+install_transaction=false
+install_committed=false
+service_was_active=false
+service_was_enabled=false
+service_update_started=false
+database_snapshot_ready=false
+service_state=""
+service_main_pid=""
+database_snapshot_paths=()
+database_snapshot_names=()
+database_symlink_paths=()
+database_symlink_names=()
+database_files=(
+    "$INSTALL_DIR/db/sublink.db"
+    "$INSTALL_DIR/db/sublink.db-wal"
+    "$INSTALL_DIR/db/sublink.db-shm"
+    "$INSTALL_DIR/db/sublink.db-journal"
+    "$INSTALL_DIR/db/config.yaml"
+)
+env_target_path=""
+env_target_snapshot_ready=false
+env_file_tmp=""
+binary_backup_path=""
+menu_backup_path=""
+service_file_tmp=""
+menu_path_tmp=""
+
+atomic_install() {
+    local source="$1"
+    local destination="$2"
+    local mode="$3"
+    local temporary
+
+    temporary="$(mktemp "${destination}.XXXXXX")" || return 1
+    if install -m "$mode" "$source" "$temporary" && mv -fT -- "$temporary" "$destination"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
 }
-trap cleanup EXIT
+
+backup_existing() {
+    local path="$1"
+    local name="$2"
+    if [[ -e "$path" || -L "$path" ]]; then
+        cp -a -- "$path" "$tmp_dir/backup-$name"
+    fi
+}
+
+restore_existing() {
+    local path="$1"
+    local name="$2"
+    rm -f -- "$path" || return 1
+    if [[ -e "$tmp_dir/backup-$name" || -L "$tmp_dir/backup-$name" ]]; then
+        cp -a -- "$tmp_dir/backup-$name" "$path" || return 1
+    fi
+}
+
+finish_install() {
+    local exit_code=$?
+    local rollback_failed=false
+    local service_stopped=true
+    local service_state=""
+    local service_main_pid=""
+    local database_index
+    trap - EXIT
+    [[ -z "$service_file_tmp" ]] || rm -f -- "$service_file_tmp" || true
+    [[ -z "$menu_path_tmp" ]] || rm -f -- "$menu_path_tmp" || true
+    [[ -z "$env_file_tmp" ]] || rm -f -- "$env_file_tmp" || true
+    if [[ "$install_transaction" == true && "$install_committed" != true ]]; then
+        say '安装未完成，正在恢复之前的文件和服务状态。\n' 'Installation failed; restoring previous files and service state.\n' >&2 || true
+        if [[ "$service_update_started" == true ]]; then
+            service_state="$(systemctl show --property=ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)"
+            service_main_pid="$(systemctl show --property=MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+            if [[ "$service_main_pid" =~ ^[1-9][0-9]*$ ]] || [[ "$service_state" =~ ^(active|activating|reloading|deactivating)$ ]]; then
+                if ! systemctl stop "$SERVICE_NAME" >/dev/null 2>&1; then
+                    rollback_failed=true
+                    service_stopped=false
+                fi
+            fi
+            if [[ "$service_stopped" == true ]]; then
+                service_state="$(systemctl show --property=ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)"
+                service_main_pid="$(systemctl show --property=MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+                if [[ "$service_main_pid" =~ ^[1-9][0-9]*$ ]] || [[ "$service_state" =~ ^(active|activating|reloading|deactivating)$ ]]; then
+                    rollback_failed=true
+                    service_stopped=false
+                fi
+            fi
+        fi
+        if [[ "$service_stopped" == true ]]; then
+            restore_existing "$INSTALL_DIR/sublink" sublink || rollback_failed=true
+            restore_existing "$INSTALL_DIR/menu.sh" install-menu || rollback_failed=true
+            restore_existing "$INSTALL_DIR/install.sh" install-script || rollback_failed=true
+            restore_existing "$INSTALL_DIR/.env" env || rollback_failed=true
+            if [[ "$env_target_snapshot_ready" == true ]]; then
+                restore_existing "$env_target_path" env-target || rollback_failed=true
+            fi
+            restore_existing "$SERVICE_FILE" service || rollback_failed=true
+            restore_existing "$MENU_PATH" menu-path || rollback_failed=true
+            if [[ "$database_snapshot_ready" == true ]]; then
+                for database_index in "${!database_snapshot_paths[@]}"; do
+                    restore_existing "${database_snapshot_paths[$database_index]}" "${database_snapshot_names[$database_index]}" || rollback_failed=true
+                done
+                for database_index in "${!database_symlink_paths[@]}"; do
+                    restore_existing "${database_symlink_paths[$database_index]}" "${database_symlink_names[$database_index]}" || rollback_failed=true
+                done
+            fi
+        fi
+        if [[ "$service_update_started" == true && "$service_stopped" == true && "$rollback_failed" == false ]]; then
+            systemctl daemon-reload >/dev/null 2>&1 || rollback_failed=true
+            if [[ "$rollback_failed" == false ]]; then
+                if [[ "$service_was_enabled" == true ]]; then
+                    systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || rollback_failed=true
+                elif systemctl is-enabled --quiet "$SERVICE_NAME"; then
+                    systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || rollback_failed=true
+                fi
+            fi
+            if [[ "$service_was_active" == true && "$rollback_failed" == false ]]; then
+                systemctl start "$SERVICE_NAME" >/dev/null 2>&1 || rollback_failed=true
+            fi
+        fi
+        if [[ "$rollback_failed" == true ]]; then
+            say '自动回滚未能完全完成；备份保留在：%s\n' 'Automatic rollback was incomplete; backups were kept at: %s\n' "$tmp_dir" >&2
+        else
+            [[ -z "$binary_backup_path" ]] || rm -f -- "$binary_backup_path"
+            [[ -z "$menu_backup_path" ]] || rm -f -- "$menu_backup_path"
+            if ! rm -rf -- "$tmp_dir"; then
+                say '安装已回滚，但临时备份无法清理：%s\n' 'Installation was rolled back, but temporary backups could not be removed: %s\n' "$tmp_dir" >&2 || true
+            fi
+        fi
+    else
+        if ! rm -rf -- "$tmp_dir"; then
+            say '临时文件无法清理：%s\n' 'Temporary installer files could not be removed: %s\n' "$tmp_dir" >&2 || true
+        fi
+    fi
+    exit "$exit_code"
+}
+trap finish_install EXIT
 
 if [[ "$install_method" == "source" ]]; then
-    ensure_tools install curl tar git sed grep awk head tail tr sort cut date cp chmod mkdir rm sleep journalctl
+    ensure_tools install curl tar git sed grep awk head tail tr sort cut date cp chmod mkdir rm sleep journalctl ip sha256sum flock mv cat readlink
 else
-    ensure_tools install curl tar sha256sum sed grep head tail tr cut date cp chmod mkdir rm sleep journalctl
+    ensure_tools install curl tar sha256sum sed grep head tail tr cut date cp chmod mkdir rm sleep journalctl ip flock mv cat readlink
 fi
+
+exec 9>/run/sublinkx-install.lock
+flock -n 9 || fail "$(say '另一个安装或更新进程正在运行。' 'Another install or update is already running.')"
 
 find_usable_go() {
     local candidate
@@ -232,13 +379,35 @@ install_go_toolchain() {
     local go_version
     local go_archive
     local go_root
+    local release_json
+    local go_sha256
 
-    go_version="$(curl -fsSL 'https://go.dev/dl/?mode=json' | sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"go([^"]+)".*/\1/p' | head -n1)" || fail "$(say '无法获取最新 Go 版本。' 'Unable to get the latest Go version.')"
+    release_json="$(curl -fsSL 'https://go.dev/dl/?mode=json')" || fail "$(say '无法获取最新 Go 版本。' 'Unable to get the latest Go version.')"
+    go_version="$(sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"go([^"]+)".*/\1/p' <<<"$release_json" | head -n1)"
     [[ -n "$go_version" ]] || fail "$(say '无法解析最新 Go 版本。' 'Unable to parse the latest Go version.')"
     go_archive="go${go_version}.linux-${go_arch}.tar.gz"
+    go_sha256="$(awk -v archive="$go_archive" '
+        /"filename"[[:space:]]*:/ {
+            filename=$0
+            sub(/^.*"filename"[[:space:]]*:[[:space:]]*"/, "", filename)
+            sub(/".*$/, "", filename)
+            in_archive=(filename == archive)
+            next
+        }
+        in_archive && /"sha256"[[:space:]]*:/ {
+            checksum=$0
+            sub(/^.*"sha256"[[:space:]]*:[[:space:]]*"/, "", checksum)
+            sub(/".*$/, "", checksum)
+            print checksum
+            exit
+        }
+        in_archive && /^[[:space:]]*}/ { in_archive=0 }
+    ' <<<"$release_json")"
+    [[ "$go_sha256" =~ ^[[:xdigit:]]{64}$ ]] || fail "$(say '无法验证 Go 安装包校验值。' 'Unable to obtain a valid Go archive checksum.')"
     go_root="/opt/sublink-go-${go_version}"
     say '正在下载 Go %s...\n' 'Downloading Go %s...\n' "$go_version"
     curl -fL "https://go.dev/dl/${go_archive}" -o "$tmp_dir/$go_archive" || fail "$(say '无法下载 Go %s。' 'Unable to download Go %s.' "$go_version")"
+    printf '%s  %s\n' "$go_sha256" "$tmp_dir/$go_archive" | sha256sum --status -c - || fail "$(say 'Go 安装包校验失败。' 'Go archive checksum verification failed.')"
     mkdir -p "$go_root"
     tar -xzf "$tmp_dir/$go_archive" -C "$go_root" --strip-components=1 || fail "$(say '无法安装 Go %s。' 'Unable to install Go %s.' "$go_version")"
     GO_BIN="$go_root/bin/go"
@@ -283,57 +452,136 @@ else
 fi
 
 [[ -s "$tmp_dir/sublink" ]] || fail "Installation package does not contain the SubLinkX executable."
+[[ -s "$script_source/menu.sh" ]] || fail "Installation package does not contain the service menu."
+[[ -s "$script_source/install.sh" ]] || fail "Installation package does not contain the installer."
 
+for managed_path in \
+    "$INSTALL_DIR/sublink" \
+    "$INSTALL_DIR/menu.sh" \
+    "$INSTALL_DIR/install.sh" \
+    "$INSTALL_DIR/.env" \
+    "$SERVICE_FILE" \
+    "$MENU_PATH"; do
+    if [[ -d "$managed_path" && ! -L "$managed_path" ]]; then
+        fail "Managed file path is a directory: $managed_path"
+    fi
+done
 mkdir -p "$INSTALL_DIR/db" "$INSTALL_DIR/logs" "$INSTALL_DIR/template"
-install -m 0755 "$script_source/menu.sh" "$INSTALL_DIR/menu.sh"
-install -m 0755 "$script_source/install.sh" "$INSTALL_DIR/install.sh"
+for database_file in "${database_files[@]}"; do
+    database_snapshot_path="$database_file"
+    if [[ -L "$database_file" ]]; then
+        database_snapshot_path="$(readlink -f -- "$database_file")" || fail "Unable to resolve database symlink: $database_file"
+        [[ -n "$database_snapshot_path" && "$database_snapshot_path" != "/" ]] || fail "Invalid database symlink target: $database_file"
+    fi
+    if [[ -e "$database_snapshot_path" && ! -f "$database_snapshot_path" ]]; then
+        fail "Database path is not a regular file: $database_snapshot_path"
+    fi
+done
 
-if [[ ! -e "$INSTALL_DIR/.env" ]]; then
-    install -m 0600 /dev/null "$INSTALL_DIR/.env"
+backup_existing "$INSTALL_DIR/sublink" sublink
+backup_existing "$INSTALL_DIR/menu.sh" install-menu
+backup_existing "$INSTALL_DIR/install.sh" install-script
+backup_existing "$INSTALL_DIR/.env" env
+backup_existing "$SERVICE_FILE" service
+backup_existing "$MENU_PATH" menu-path
+if systemctl is-enabled --quiet "$SERVICE_NAME"; then
+    service_was_enabled=true
+fi
+install_transaction=true
+
+env_destination="$INSTALL_DIR/.env"
+if [[ -L "$INSTALL_DIR/.env" ]]; then
+    env_target_path="$(readlink -f -- "$INSTALL_DIR/.env")" || fail "Unable to resolve environment config symlink."
+    [[ -n "$env_target_path" && "$env_target_path" != "/" ]] || fail "Invalid environment config symlink target."
+    [[ ! -e "$env_target_path" || -f "$env_target_path" ]] || fail "Environment config target is not a regular file: $env_target_path"
+    env_parent="${env_target_path%/*}"
+    [[ -n "$env_parent" ]] || env_parent="/"
+    [[ -d "$env_parent" ]] || fail "Environment config target directory does not exist: $env_parent"
+    backup_existing "$env_target_path" env-target
+    env_target_snapshot_ready=true
+    env_destination="$env_target_path"
+elif [[ -e "$INSTALL_DIR/.env" && ! -f "$INSTALL_DIR/.env" ]]; then
+    fail "$(say '环境配置不是普通文件：%s/.env' 'Environment config is not a regular file: %s/.env' "$INSTALL_DIR")"
+fi
+
+env_file_tmp="$(mktemp "${env_destination}.XXXXXX")"
+if [[ -e "$INSTALL_DIR/.env" ]]; then
+    cat -- "$INSTALL_DIR/.env" >"$env_file_tmp"
+else
+    : >"$env_file_tmp"
     if [[ -r /dev/tty ]]; then
         say '允许访问的客户端 IP/CIDR（多个值用逗号分隔，留空仅允许本机访问）：' 'Allowed client IPs/CIDRs (comma-separated; leave blank for loopback only): ' >/dev/tty
         IFS= read -r allowed_client_ips </dev/tty || allowed_client_ips=""
         if [[ -n "$allowed_client_ips" ]]; then
-            printf 'ALLOWED_CLIENT_IPS=%s\n' "$allowed_client_ips" >"$INSTALL_DIR/.env"
+            printf 'ALLOWED_CLIENT_IPS=%s\n' "$allowed_client_ips" >"$env_file_tmp"
         fi
     else
         say '尚未设置 ALLOWED_CLIENT_IPS；配置 %s/.env 前将阻止远程客户端访问。\n' 'ALLOWED_CLIENT_IPS is unset; remote clients will be blocked until you configure %s/.env.\n' "$INSTALL_DIR" >&2
     fi
 fi
-chmod 0600 "$INSTALL_DIR/.env"
-if grep -q '^SUBLINK_LANG=' "$INSTALL_DIR/.env"; then
-    sed -i "s/^SUBLINK_LANG=.*/SUBLINK_LANG=$ui_language/" "$INSTALL_DIR/.env"
+chmod 0600 "$env_file_tmp"
+if grep -q '^SUBLINK_LANG=' "$env_file_tmp"; then
+    sed -i "s/^SUBLINK_LANG=.*/SUBLINK_LANG=$ui_language/" "$env_file_tmp"
 else
-    printf '\nSUBLINK_LANG=%s\n' "$ui_language" >>"$INSTALL_DIR/.env"
+    printf '\nSUBLINK_LANG=%s\n' "$ui_language" >>"$env_file_tmp"
 fi
-chmod 0600 "$INSTALL_DIR/.env"
+chmod 0600 "$env_file_tmp"
+mv -fT -- "$env_file_tmp" "$env_destination"
+env_file_tmp=""
 
-timestamp="$(date +%Y%m%d%H%M%S)"
-had_binary=false
-had_service=false
+timestamp="$(date +%Y%m%d%H%M%S)-$$"
+backup_index=0
+while [[ -e "$INSTALL_DIR/sublink.bak.${timestamp}" || -e "${MENU_PATH}.bak.${timestamp}" ]]; do
+    backup_index=$((backup_index + 1))
+    timestamp="$(date +%Y%m%d%H%M%S)-$$-${backup_index}"
+done
 if [[ -f "$INSTALL_DIR/sublink" ]]; then
-    cp -p "$INSTALL_DIR/sublink" "$tmp_dir/previous-sublink"
-    had_binary=true
-fi
-if [[ -f "$SERVICE_FILE" ]]; then
-    cp -p "$SERVICE_FILE" "$tmp_dir/previous-service"
-    had_service=true
+    binary_backup_path="$INSTALL_DIR/sublink.bak.${timestamp}"
+    cp -p "$INSTALL_DIR/sublink" "$binary_backup_path"
 fi
 
-if systemctl is-active --quiet "$SERVICE_NAME"; then
+service_state="$(systemctl show --property=ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)"
+service_main_pid="$(systemctl show --property=MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+if [[ "$service_main_pid" =~ ^[1-9][0-9]*$ ]] || [[ "$service_state" =~ ^(active|activating|reloading|deactivating)$ ]]; then
+    service_was_active=true
+fi
+service_update_started=true
+if [[ "$service_was_active" == true ]]; then
     systemctl stop "$SERVICE_NAME"
 fi
-
-if [[ "$had_binary" == true ]]; then
-    cp -p "$INSTALL_DIR/sublink" "$INSTALL_DIR/sublink.bak.${timestamp}"
+service_state="$(systemctl show --property=ActiveState --value "$SERVICE_NAME" 2>/dev/null || true)"
+service_main_pid="$(systemctl show --property=MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+if [[ "$service_main_pid" =~ ^[1-9][0-9]*$ ]] || [[ "$service_state" =~ ^(active|activating|reloading|deactivating)$ ]]; then
+    fail "$(say '无法停止现有服务，已取消更新。' 'Could not stop the existing service; update cancelled.')"
 fi
+
+database_snapshot_paths=()
+database_snapshot_names=()
+database_symlink_paths=()
+database_symlink_names=()
+for database_file in "${database_files[@]}"; do
+    database_snapshot_path="$database_file"
+    if [[ -L "$database_file" ]]; then
+        database_snapshot_path="$(readlink -f -- "$database_file")" || fail "Unable to resolve database symlink: $database_file"
+        [[ -n "$database_snapshot_path" && "$database_snapshot_path" != "/" ]] || fail "Invalid database symlink target: $database_file"
+        database_symlink_paths+=("$database_file")
+        database_symlink_names+=("database-link-${database_file##*/}")
+        backup_existing "$database_file" "database-link-${database_file##*/}"
+    fi
+    database_snapshot_paths+=("$database_snapshot_path")
+    database_snapshot_names+=("database-${database_file##*/}")
+    backup_existing "$database_snapshot_path" "database-${database_file##*/}"
+done
+database_snapshot_ready=true
+
 if [[ -e "$MENU_PATH" ]] && ! grep -Fq 'SubLinkX service manager' "$MENU_PATH"; then
-    cp -p "$MENU_PATH" "${MENU_PATH}.bak.${timestamp}"
+    menu_backup_path="${MENU_PATH}.bak.${timestamp}"
+    cp -p "$MENU_PATH" "$menu_backup_path"
 fi
-install -m 0755 "$INSTALL_DIR/menu.sh" "$MENU_PATH"
-install -m 0755 "$tmp_dir/sublink" "$INSTALL_DIR/sublink"
+atomic_install "$tmp_dir/sublink" "$INSTALL_DIR/sublink" 0755 || fail "$(say '无法安装 SubLinkX 程序文件。' 'Unable to install the SubLinkX executable.')"
 
-cat >"$SERVICE_FILE" <<EOF
+service_file_tmp="$(mktemp "${SERVICE_FILE}.XXXXXX")"
+cat >"$service_file_tmp" <<EOF
 [Unit]
 Description=SubLinkX Service
 After=network-online.target
@@ -350,28 +598,21 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+chmod 0644 "$service_file_tmp"
+mv -fT -- "$service_file_tmp" "$SERVICE_FILE"
+service_file_tmp=""
 
 systemctl daemon-reload
 systemctl enable "$SERVICE_NAME" >/dev/null
+atomic_install "$script_source/menu.sh" "$INSTALL_DIR/menu.sh" 0755 || fail "$(say '无法安装服务菜单。' 'Unable to install the service menu.')"
+atomic_install "$script_source/install.sh" "$INSTALL_DIR/install.sh" 0755 || fail "$(say '无法安装安装脚本。' 'Unable to install the installer.')"
+menu_path_tmp="$(mktemp "${MENU_PATH}.XXXXXX")"
+install -m 0755 "$INSTALL_DIR/menu.sh" "$menu_path_tmp"
+mv -fT -- "$menu_path_tmp" "$MENU_PATH"
+menu_path_tmp=""
 service_start_time="$(date --iso-8601=seconds)"
 if ! systemctl restart "$SERVICE_NAME"; then
-    printf 'Service failed to start; restoring the previous installation.\n' >&2
-    if [[ "$had_binary" == true ]]; then
-        install -m 0755 "$tmp_dir/previous-sublink" "$INSTALL_DIR/sublink"
-    else
-        rm -f "$INSTALL_DIR/sublink"
-    fi
-    if [[ "$had_service" == true ]]; then
-        cp -p "$tmp_dir/previous-service" "$SERVICE_FILE"
-    else
-        systemctl disable "$SERVICE_NAME" >/dev/null 2>&1 || true
-        rm -f "$SERVICE_FILE"
-    fi
-    systemctl daemon-reload
-    if [[ "$had_service" == true ]]; then
-        systemctl restart "$SERVICE_NAME" || true
-    fi
-    fail "SubLinkX did not start. See: journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
+    fail "$(say 'SubLinkX 未能启动。' 'SubLinkX did not start.')"
 fi
 
 initial_credentials=""
@@ -390,28 +631,86 @@ if command -v journalctl >/dev/null 2>&1; then
         sleep 1
     done
 fi
+if [[ "$service_initialized" != true ]] || ! systemctl is-active --quiet "$SERVICE_NAME"; then
+    fail "$(say '服务未能完成初始化，正在回滚安装。' 'Service initialization failed; rolling back the installation.')"
+fi
+
+install_committed=true
+
+detect_private_ipv4() {
+    local line index interface address
+    local -a addresses=()
+
+    while IFS= read -r line; do
+        read -r index interface _ address _ <<<"$line"
+        interface="${interface%%@*}"
+        case "$interface" in
+            docker*|br-*|veth*|virbr*|cni*|flannel*|podman*) continue ;;
+        esac
+        address="${address%%/*}"
+        case "$address" in
+            10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*)
+                case " ${addresses[*]} " in
+                    *" $address "*) ;;
+                    *) addresses+=("$address") ;;
+                esac
+                ;;
+        esac
+    done < <(ip -o -4 addr show scope global 2>/dev/null || true)
+
+    printf '%s\n' "${addresses[@]}"
+}
+
+is_ipv4_address() {
+    local octet
+    local -a octets=()
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS=. read -r -a octets <<<"$1"
+    for octet in "${octets[@]}"; do
+        ((10#$octet <= 255)) || return 1
+    done
+}
+
+private_ipv4="$(detect_private_ipv4)"
+public_ipv4="$(curl -4fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+is_ipv4_address "$public_ipv4" || public_ipv4=""
+panel_port="$(sed -nE 's/^[[:space:]]*port:[[:space:]]*([0-9]+).*$/\1/p' "$INSTALL_DIR/db/config.yaml" 2>/dev/null | tail -n1)"
+[[ "$panel_port" =~ ^[0-9]+$ ]] || panel_port=8000
 
 say '\nSubLinkX 已安装并运行。\n' '\nSubLinkX is installed and running.\n'
-say '面板地址：http://<服务器 IP>:8000（默认端口，可在 db/config.yaml 中配置）\n' 'Panel: http://<server-ip>:8000 (default; configured in db/config.yaml)\n'
-say '服务状态：systemctl status %s\n' 'Service status: systemctl status %s\n' "$SERVICE_NAME"
-say '服务日志：journalctl -u %s -f\n' 'Service logs: journalctl -u %s -f\n' "$SERVICE_NAME"
-say '安装目录：%s\n' 'Installation directory: %s\n' "$INSTALL_DIR"
 allowed_client_ips="$(sed -nE 's/^[[:space:]]*ALLOWED_CLIENT_IPS[[:space:]]*=[[:space:]]*(.*)$/\1/p' "$INSTALL_DIR/.env" | tail -n1 | tr -d '[:space:]' | sed "s/[\"']//g")"
 if [[ -z "$allowed_client_ips" ]]; then
     say 'ALLOWED_CLIENT_IPS 为空，仅允许本机访问面板。\n' 'ALLOWED_CLIENT_IPS is empty; only loopback clients can access the panel.\n'
 fi
 
+say '面板地址：\n内网：' 'Panel addresses:\nLAN: '
+if [[ -n "$private_ipv4" ]]; then
+    while IFS= read -r address; do
+        [[ -z "$address" ]] || printf 'http://%s:%s\n' "$address" "$panel_port"
+    done <<<"$private_ipv4"
+else
+    say '未检测到\n' 'Not detected\n'
+fi
+say '公网：' 'Public: '
+if [[ -n "$public_ipv4" ]]; then
+    printf 'http://%s:%s\n' "$public_ipv4" "$panel_port"
+else
+    say '未检测到\n' 'Not detected\n'
+fi
+
 if [[ -n "$initial_credentials" ]]; then
+    initial_password="$(printf '%s\n' "$initial_credentials" | sed -nE 's/.*初始化密码：([^[:space:]]+).*/\1/p' | tail -n1)"
+    [[ -n "$initial_password" ]] || initial_password="$initial_credentials"
     if [[ "$ui_language" == "zh" ]]; then
-        printf '\n初始管理员凭据（请妥善保存）：\n%s\n' "$initial_credentials"
+        printf '用户：admin\n密码：%s\n' "$initial_password"
     else
-        printf '\nInitial administrator credentials (store them securely):\n%s\n' "$initial_credentials"
+        printf 'Username: admin\nPassword: %s\n' "$initial_password"
     fi
 elif [[ "$service_initialized" == true ]]; then
     if [[ "$ui_language" == "zh" ]]; then
-        printf '数据库中已有管理员账号，未生成新密码。请使用原密码登录；如已忘记，请从服务菜单选择“重置管理员账号”。\n'
+        printf '用户：admin\n密码：已有账号密码未变更。如已忘记，请从服务菜单重置。\n'
     else
-        printf 'An administrator account already exists, so no new password was generated. Use the existing password or reset it from the service menu if needed.\n'
+        printf 'Username: admin\nPassword: existing password unchanged. Reset it from the service menu if needed.\n'
     fi
 else
     if [[ "$ui_language" == "zh" ]]; then

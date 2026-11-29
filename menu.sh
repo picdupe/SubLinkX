@@ -39,7 +39,8 @@ pause() {
 
 while true; do
     say '\nSubLinkX 服务管理\n' '\nSubLinkX service manager\n'
-    say '版本：%s\n' 'Version: %s\n' "$("$BIN" --version 2>/dev/null || printf 'unknown')"
+    version="$(cd -- "$INSTALL_DIR" && "$BIN" --version 2>/dev/null || printf 'unknown')"
+    say '版本：%s\n' 'Version: %s\n' "$version"
     say '状态：%s\n' 'Status: %s\n' "$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || printf '未安装')"
     printf '\n'
     say '0. 退出\n' '0. Exit\n'
@@ -59,7 +60,7 @@ while true; do
         1) systemctl start "$SERVICE_NAME" ;;
         2) systemctl stop "$SERVICE_NAME" ;;
         3) systemctl restart "$SERVICE_NAME" ;;
-        4) systemctl status --no-pager "$SERVICE_NAME" ;;
+        4) systemctl status --no-pager "$SERVICE_NAME" || true ;;
         5) journalctl -u "$SERVICE_NAME" -n 100 --no-pager ;;
         6)
             say '数据库和配置：%s/db\n' 'Database and config: %s/db\n' "$INSTALL_DIR"
@@ -81,8 +82,12 @@ while true; do
             if [[ -z "$username" || -z "$password" ]]; then
                 say '用户名和密码不能为空。\n' 'Username and password cannot be empty.\n' >&2
             else
-                "$BIN" setting -username "$username" -password "$password"
-                systemctl restart "$SERVICE_NAME"
+                password_bytes="$(LC_ALL=C printf '%s' "$password" | wc -c)"
+                if ((password_bytes < 8 || password_bytes > 72)); then
+                    say '密码长度必须为 8 到 72 字节。\n' 'Password must be between 8 and 72 bytes.\n' >&2
+                elif printf '%s' "$password" | (cd -- "$INSTALL_DIR" && "$BIN" setting -username "$username" -password-stdin); then
+                    systemctl restart "$SERVICE_NAME"
+                fi
             fi
             unset password
             ;;
@@ -118,7 +123,15 @@ while true; do
         10)
             read -r -p "$(say '确认卸载 SubLinkX？（y/N）：' 'Uninstall SubLinkX? (y/N): ')" confirm
             if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                systemctl disable --now "$SERVICE_NAME" || true
+                if systemctl is-active --quiet "$SERVICE_NAME" && ! systemctl stop "$SERVICE_NAME"; then
+                    say '无法停止服务，已取消卸载。\n' 'Could not stop the service; uninstall cancelled.\n' >&2
+                    continue
+                fi
+                if systemctl is-active --quiet "$SERVICE_NAME"; then
+                    say '服务仍在运行，已取消卸载。\n' 'The service is still running; uninstall cancelled.\n' >&2
+                    continue
+                fi
+                systemctl disable "$SERVICE_NAME" || true
                 rm -f "$SERVICE_FILE"
                 systemctl daemon-reload
                 rm -f "$BIN" "$INSTALL_DIR/menu.sh" "$INSTALL_DIR/install.sh" /usr/bin/sublink
