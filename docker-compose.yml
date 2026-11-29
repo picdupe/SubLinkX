@@ -1,13 +1,10 @@
 services:
   sublink:
     container_name: SubLinkX
-    image: sublinkx:latest
+    image: ghcr.io/picdupe/sublinkx:latest
     user: "${SUBLINK_UID:-10001}:${SUBLINK_GID:-10001}"
-    build:
-      context: .  # 指定 Dockerfile 的上下文（当前目录）
-      dockerfile: Dockerfile  # 指定 Dockerfile 的名称，如果是默认的 "Dockerfile"，可以省略此行
     ports:
-      - "8000:8000"  # 将容器的 8000 端口映射到主机的 8000 端口
+      - "8000:8000"
     volumes:
       - ./db:/app/db
       - ./template:/app/template
@@ -17,4 +14,4 @@ services:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       ALLOWED_CLIENT_IPS: ${ALLOWED_CLIENT_IPS:-}
       TZ: Asia/Shanghai
-    restart: unless-stopped  # 设置容器重启策略
+    restart: unless-stopped
