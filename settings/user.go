@@ -9,12 +9,19 @@ import (
 )
 
 // 重置默认用户
-func ResetUser(username string, password string) error {
+func ValidateResetUser(username string, password string) error {
 	if username == "" || password == "" {
 		return fmt.Errorf("username and password are required")
 	}
 	if len(password) < 8 || len(password) > 72 {
 		return fmt.Errorf("password must be between 8 and 72 bytes")
+	}
+	return nil
+}
+
+func ResetUser(username string, password string) error {
+	if err := ValidateResetUser(username, password); err != nil {
+		return err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {

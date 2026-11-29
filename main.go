@@ -5,6 +5,7 @@ import (
 	"embed"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -72,61 +73,80 @@ func Templateinit() {
 }
 
 func main() {
-	if err := loadDotEnv(".env"); err != nil {
-		log.Fatalf("load .env: %v", err)
-	}
-	// 初始化配置
-	if err := models.ConfigInit(); err != nil {
-		log.Fatalf("initialize configuration: %v", err)
-	}
-	config := models.ReadConfig() // 读取配置文件
-	var port = config.Port        // 读取端口号
-	// 获取版本号
-	var Isversion bool
 	version = "2.2"
-	flag.BoolVar(&Isversion, "version", false, "显示版本号")
+	var isVersion bool
+	flag.BoolVar(&isVersion, "version", false, "显示版本号")
 	flag.Parse()
-	if Isversion {
+	if isVersion {
 		fmt.Println(version)
 		return
 	}
-	// 初始化数据库
-	if err := models.InitSqlite(); err != nil {
-		log.Fatalf("数据库初始化失败: %v", err)
+
+	args := os.Args[1:]
+	command := ""
+	if len(args) > 0 {
+		command = args[0]
 	}
-	// 获取命令行参数
-	args := os.Args
-	// 如果长度小于2则没有接收到任何参数
-	if len(args) < 2 {
-		Run(port)
-		return
+	if command != "" && command != "run" && command != "setting" {
+		log.Fatalf("unknown command: %s", command)
 	}
-	// 命令行参数选择
-	settingCmd := flag.NewFlagSet("setting", flag.ExitOnError)
-	var username, password string
-	settingCmd.StringVar(&username, "username", "", "设置账号")
-	settingCmd.StringVar(&password, "password", "", "设置密码")
-	settingCmd.IntVar(&port, "port", 8000, "修改端口")
-	switch args[1] {
-	// 解析setting命令标志
-	case "setting":
-		settingCmd.Parse(args[2:])
+
+	if command == "setting" {
+		settingCmd := flag.NewFlagSet("setting", flag.ExitOnError)
+		var username, password string
+		var passwordStdin bool
+		settingCmd.StringVar(&username, "username", "", "设置账号")
+		settingCmd.StringVar(&password, "password", "", "设置密码")
+		settingCmd.BoolVar(&passwordStdin, "password-stdin", false, "从标准输入读取密码")
+		if err := settingCmd.Parse(args[1:]); err != nil {
+			log.Fatalf("parse setting options: %v", err)
+		}
+		if passwordStdin {
+			if password != "" {
+				log.Fatal("use either -password or -password-stdin, not both")
+			}
+			passwordBytes, err := io.ReadAll(io.LimitReader(os.Stdin, 73))
+			if err != nil {
+				log.Fatalf("read password from stdin: %v", err)
+			}
+			password = string(passwordBytes)
+		}
+		if err := settings.ValidateResetUser(username, password); err != nil {
+			log.Fatalf("invalid administrator credentials: %v", err)
+		}
+		if err := models.InitSqliteForUserReset(); err != nil {
+			log.Fatalf("initialize database for administrator reset: %v", err)
+		}
 		if err := settings.ResetUser(username, password); err != nil {
 			log.Fatalf("reset administrator account: %v", err)
 		}
 		return
-	case "run":
-		settingCmd.Parse(args[2:])
-		if err := models.SetConfig(models.Config{
-			Port: port,
-		}); err != nil {
+	}
+
+	if err := loadDotEnv(".env"); err != nil {
+		log.Fatalf("load .env: %v", err)
+	}
+	if err := models.ConfigInit(); err != nil {
+		log.Fatalf("initialize configuration: %v", err)
+	}
+	config := models.ReadConfig()
+	port := config.Port
+	if command == "run" {
+		runCmd := flag.NewFlagSet("run", flag.ExitOnError)
+		runCmd.IntVar(&port, "port", config.Port, "修改端口")
+		if err := runCmd.Parse(args[1:]); err != nil {
+			log.Fatalf("parse run options: %v", err)
+		}
+	}
+	if err := models.InitSqlite(); err != nil {
+		log.Fatalf("数据库初始化失败: %v", err)
+	}
+	if command == "run" {
+		if err := models.SetConfig(models.Config{Port: port}); err != nil {
 			log.Fatalf("save configuration: %v", err)
 		}
-		Run(port)
-	default:
-		return
-
 	}
+	Run(port)
 }
 
 func Run(port int) {

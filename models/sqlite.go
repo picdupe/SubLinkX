@@ -15,6 +15,17 @@ var DB *gorm.DB
 var isInitialized bool
 
 func InitSqlite() error {
+	return initSqlite(true)
+}
+
+func InitSqliteForUserReset() error {
+	if err := ConfigInit(); err != nil {
+		return fmt.Errorf("initialize configuration for administrator reset: %w", err)
+	}
+	return initSqlite(false)
+}
+
+func initSqlite(createInitialAdmin bool) error {
 	if isInitialized {
 		return nil
 	}
@@ -34,20 +45,22 @@ func InitSqlite() error {
 	}
 	var existingUser User
 	if err := db.First(&existingUser).Error; errors.Is(err, gorm.ErrRecordNotFound) {
-		initialPassword, err := utils.RandString(32)
-		if err != nil {
-			return fmt.Errorf("generate initial admin password: %w", err)
+		if createInitialAdmin {
+			initialPassword, err := utils.RandString(32)
+			if err != nil {
+				return fmt.Errorf("generate initial admin password: %w", err)
+			}
+			admin := &User{
+				Username: "admin",
+				Password: initialPassword,
+				Role:     "admin",
+				Nickname: "管理员",
+			}
+			if err := admin.Create(); err != nil {
+				return fmt.Errorf("create initial admin user: %w", err)
+			}
+			log.Printf("已创建初始管理员账号 admin，请立即修改初始化密码：%s", initialPassword)
 		}
-		admin := &User{
-			Username: "admin",
-			Password: initialPassword,
-			Role:     "admin",
-			Nickname: "管理员",
-		}
-		if err := admin.Create(); err != nil {
-			return fmt.Errorf("create initial admin user: %w", err)
-		}
-		log.Printf("已创建初始管理员账号 admin，请立即修改初始化密码：%s", initialPassword)
 	} else if err != nil {
 		return fmt.Errorf("read initial admin user: %w", err)
 	}
