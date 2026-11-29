@@ -49,7 +49,7 @@ install_packages() {
             esac
             ;;
           awk) mapped_package="gawk" ;;
-          systemctl) mapped_package="systemd" ;;
+          systemctl|journalctl) mapped_package="systemd" ;;
         esac
         packages+=("$mapped_package")
     done
@@ -81,7 +81,7 @@ ensure_tools() {
         fi
         missing=true
         case "$command_name" in
-            sha256sum|install|head|tail|tr|sort|cut|date|cp|chmod|mkdir|rm) package="coreutils" ;;
+            sha256sum|install|head|tail|tr|sort|cut|date|cp|chmod|mkdir|rm|sleep) package="coreutils" ;;
             *) package="$command_name" ;;
         esac
         case " ${packages[*]} " in
@@ -129,6 +129,17 @@ case "${timezone,,}" in
     *) default_language="en" ;;
 esac
 
+say() {
+    local chinese="$1"
+    local english="$2"
+    shift 2
+    if [[ "$ui_language" == "zh" ]]; then
+        printf "$chinese" "$@"
+    else
+        printf "$english" "$@"
+    fi
+}
+
 if [[ -r /dev/tty ]]; then
     ui_language="$default_language"
     if [[ "$default_language" == "zh" ]]; then
@@ -136,16 +147,16 @@ if [[ -r /dev/tty ]]; then
     else
         language_prompt='Current default language: English'
     fi
-    printf '%s\nChoose language / 选择语言:\n  1. 简体中文\n  2. English\n' "$language_prompt" >/dev/tty
+    printf '%s\nChoose language / 选择语言:\n  1. English\n  2. 简体中文\n' "$language_prompt" >/dev/tty
     printf 'Selection [1-2, Enter to accept default]: ' >/dev/tty
     IFS= read -r language_choice </dev/tty || language_choice=""
     if [[ -z "$language_choice" ]]; then
         language_choice="$ui_language"
     fi
     case "$language_choice" in
-        1|zh|zh-CN|zh-cn) ui_language="zh" ;;
-        2|en|en-US|en-us) ui_language="en" ;;
-        *) fail "Choose 1 (简体中文) or 2 (English)." ;;
+        1|en|en-US|en-us) ui_language="en" ;;
+        2|zh|zh-CN|zh-cn) ui_language="zh" ;;
+        *) fail "$(say '请输入 1（简体中文）或 2（English）。' 'Choose 1 (Simplified Chinese) or 2 (English).')" ;;
     esac
 else
     ui_language="${SUBLINK_LANG:-$default_language}"
@@ -159,18 +170,18 @@ fi
 install_method="${SUBLINK_INSTALL_METHOD:-}"
 if [[ -z "$install_method" ]]; then
     if [[ -r /dev/tty ]]; then
-        printf 'Choose installation method:\n  1. Build from source\n  2. Install prebuilt release\n' >/dev/tty
-        printf 'Selection [1-2]: ' >/dev/tty
+        say '请选择安装方式：\n  1. 从源码编译\n  2. 安装预构建包\n' 'Choose installation method:\n  1. Build from source\n  2. Install prebuilt release\n' >/dev/tty
+        say '请输入选项 [1-2]：' 'Selection [1-2]: ' >/dev/tty
         IFS= read -r install_method </dev/tty || install_method=""
     else
-        fail "Set SUBLINK_INSTALL_METHOD to 'source' or 'prebuilt' for non-interactive installation."
+        fail "$(say '非交互安装请设置 SUBLINK_INSTALL_METHOD 为 source 或 prebuilt。' 'Set SUBLINK_INSTALL_METHOD to source or prebuilt for non-interactive installation.')"
     fi
 fi
 
 case "$(uname -m)" in
     x86_64|amd64) go_arch="amd64" ;;
     aarch64|arm64) go_arch="arm64" ;;
-    *) fail "Unsupported CPU architecture: $(uname -m)" ;;
+    *) fail "$(say '不支持的 CPU 架构：%s\n' 'Unsupported CPU architecture: %s\n' "$(uname -m)")" ;;
 esac
 
 case "$install_method" in
@@ -180,7 +191,7 @@ case "$install_method" in
     2|prebuilt)
         install_method="prebuilt"
         ;;
-    *) fail "Choose '1'/'source' or '2'/'prebuilt'." ;;
+    *) fail "$(say '请选择 1/source 或 2/prebuilt。' 'Choose 1/source or 2/prebuilt.')" ;;
 esac
 
 tmp_dir="$(mktemp -d)"
@@ -190,9 +201,9 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "$install_method" == "source" ]]; then
-    ensure_tools install curl tar git sed grep awk head tail tr sort cut date cp chmod mkdir rm
+    ensure_tools install curl tar git sed grep awk head tail tr sort cut date cp chmod mkdir rm sleep journalctl
 else
-    ensure_tools install curl tar sha256sum sed grep head tail tr cut date cp chmod mkdir rm
+    ensure_tools install curl tar sha256sum sed grep head tail tr cut date cp chmod mkdir rm sleep journalctl
 fi
 
 find_usable_go() {
@@ -222,14 +233,14 @@ install_go_toolchain() {
     local go_archive
     local go_root
 
-    go_version="$(curl -fsSL 'https://go.dev/dl/?mode=json' | sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"go([^"]+)".*/\1/p' | head -n1)" || fail "Unable to get the latest Go version."
-    [[ -n "$go_version" ]] || fail "Unable to parse the latest Go version."
+    go_version="$(curl -fsSL 'https://go.dev/dl/?mode=json' | sed -nE 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"go([^"]+)".*/\1/p' | head -n1)" || fail "$(say '无法获取最新 Go 版本。' 'Unable to get the latest Go version.')"
+    [[ -n "$go_version" ]] || fail "$(say '无法解析最新 Go 版本。' 'Unable to parse the latest Go version.')"
     go_archive="go${go_version}.linux-${go_arch}.tar.gz"
     go_root="/opt/sublink-go-${go_version}"
-    printf 'Downloading Go %s...\n' "$go_version"
-    curl -fL "https://go.dev/dl/${go_archive}" -o "$tmp_dir/$go_archive" || fail "Unable to download Go ${go_version}."
+    say '正在下载 Go %s...\n' 'Downloading Go %s...\n' "$go_version"
+    curl -fL "https://go.dev/dl/${go_archive}" -o "$tmp_dir/$go_archive" || fail "$(say '无法下载 Go %s。' 'Unable to download Go %s.' "$go_version")"
     mkdir -p "$go_root"
-    tar -xzf "$tmp_dir/$go_archive" -C "$go_root" --strip-components=1 || fail "Unable to install Go ${go_version}."
+    tar -xzf "$tmp_dir/$go_archive" -C "$go_root" --strip-components=1 || fail "$(say '无法安装 Go %s。' 'Unable to install Go %s.' "$go_version")"
     GO_BIN="$go_root/bin/go"
 }
 
@@ -242,30 +253,31 @@ if [[ "$install_method" == "source" ]] && ! find_usable_go; then
 fi
 
 if [[ "$install_method" == "source" ]]; then
-    printf 'Cloning %s (%s)...\n' "$REPO_URL" "$BRANCH"
-    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$tmp_dir/source" || fail "Unable to clone the project source."
+    say '正在克隆 %s（分支 %s）...\n' 'Cloning %s (branch %s)...\n' "$REPO_URL" "$BRANCH"
+    git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$tmp_dir/source" || fail "$(say '无法克隆项目源码。' 'Unable to clone the project source.')"
 
-    printf 'Building SubLinkX for linux/%s...\n' "$go_arch"
+    say '正在为 linux/%s 编译 SubLinkX...\n' 'Building SubLinkX for linux/%s...\n' "$go_arch"
     (
         cd "$tmp_dir/source"
         CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" "$GO_BIN" build -ldflags='-w -s' -o "$tmp_dir/sublink" .
-    ) || fail "Build failed. Check Go module access and build output above."
+    ) || fail "$(say '编译失败，请检查 Go 模块网络访问和上方构建输出。' 'Build failed. Check Go module access and build output above.')"
     script_source="$tmp_dir/source"
 else
-    printf 'Using the latest prebuilt release from %s.\n' "$RELEASE_REPO"
+    say '正在使用 %s 的最新预构建发行版。\n' 'Using the latest prebuilt release from %s.\n' "$RELEASE_REPO"
     asset="sublink-linux-${go_arch}.tar.gz"
     release_api="https://api.github.com/repos/${RELEASE_REPO}/releases/latest"
-    release_tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$release_api" | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)" || fail "Unable to find the latest release."
-    [[ -n "$release_tag" ]] || fail "No published release found. Publish a version tag or choose source installation."
+    release_tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$release_api" | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)" || fail "$(say '无法获取最新发行版。' 'Unable to find the latest release.')"
+    [[ -n "$release_tag" ]] || fail "$(say '没有已发布的发行版，请先发布版本标签或选择源码安装。' 'No published release found. Publish a version tag or choose source installation.')"
 
     asset_base="https://github.com/${RELEASE_REPO}/releases/download/${release_tag}/${asset}"
-    printf 'Downloading prebuilt SubLinkX %s for linux/%s...\n' "$release_tag" "$go_arch"
-    curl -fL "$asset_base" -o "$tmp_dir/$asset" || fail "Prebuilt asset not found: ${asset}"
-    curl -fL "${asset_base}.sha256" -o "$tmp_dir/${asset}.sha256" || fail "Prebuilt checksum not found."
-    (cd "$tmp_dir" && sha256sum -c "${asset}.sha256") || fail "Prebuilt package checksum verification failed."
+    say '正在下载 SubLinkX %s 预构建包（linux/%s）...\n' 'Downloading prebuilt SubLinkX %s for linux/%s...\n' "$release_tag" "$go_arch"
+    curl -fL "$asset_base" -o "$tmp_dir/$asset" || fail "$(say '未找到预构建文件：%s' 'Prebuilt asset not found: %s' "$asset")"
+    curl -fL "${asset_base}.sha256" -o "$tmp_dir/${asset}.sha256" || fail "$(say '未找到预构建包校验文件。' 'Prebuilt checksum not found.')"
+    (cd "$tmp_dir" && sha256sum --status -c "${asset}.sha256") || fail "$(say '预构建包校验失败。' 'Prebuilt package checksum verification failed.')"
+    say '预构建包校验通过。\n' 'Prebuilt package checksum verified.\n'
 
     mkdir -p "$tmp_dir/prebuilt"
-    tar -xzf "$tmp_dir/$asset" -C "$tmp_dir/prebuilt" || fail "Unable to extract the prebuilt package."
+    tar -xzf "$tmp_dir/$asset" -C "$tmp_dir/prebuilt" || fail "$(say '无法解压预构建包。' 'Unable to extract the prebuilt package.')"
     install -m 0755 "$tmp_dir/prebuilt/sublink" "$tmp_dir/sublink"
     script_source="$tmp_dir/prebuilt"
 fi
@@ -279,13 +291,13 @@ install -m 0755 "$script_source/install.sh" "$INSTALL_DIR/install.sh"
 if [[ ! -e "$INSTALL_DIR/.env" ]]; then
     install -m 0600 /dev/null "$INSTALL_DIR/.env"
     if [[ -r /dev/tty ]]; then
-        printf 'Allowed client IPs/CIDRs (comma-separated; leave blank for loopback only): ' >/dev/tty
+        say '允许访问的客户端 IP/CIDR（多个值用逗号分隔，留空仅允许本机访问）：' 'Allowed client IPs/CIDRs (comma-separated; leave blank for loopback only): ' >/dev/tty
         IFS= read -r allowed_client_ips </dev/tty || allowed_client_ips=""
         if [[ -n "$allowed_client_ips" ]]; then
             printf 'ALLOWED_CLIENT_IPS=%s\n' "$allowed_client_ips" >"$INSTALL_DIR/.env"
         fi
     else
-        printf 'ALLOWED_CLIENT_IPS is unset; remote clients will be blocked until you configure %s/.env.\n' "$INSTALL_DIR" >&2
+        say '尚未设置 ALLOWED_CLIENT_IPS；配置 %s/.env 前将阻止远程客户端访问。\n' 'ALLOWED_CLIENT_IPS is unset; remote clients will be blocked until you configure %s/.env.\n' "$INSTALL_DIR" >&2
     fi
 fi
 chmod 0600 "$INSTALL_DIR/.env"
@@ -362,29 +374,49 @@ if ! systemctl restart "$SERVICE_NAME"; then
     fail "SubLinkX did not start. See: journalctl -u ${SERVICE_NAME} -n 100 --no-pager"
 fi
 
-printf '\nSubLinkX is installed and running.\n'
-printf 'Panel: http://<server-ip>:8000 (default; configured in db/config.yaml)\n'
-printf 'Service status: systemctl status %s\n' "$SERVICE_NAME"
-printf 'Service logs: journalctl -u %s -f\n' "$SERVICE_NAME"
-printf 'Installation directory: %s\n' "$INSTALL_DIR"
-allowed_client_ips="$(sed -nE 's/^[[:space:]]*ALLOWED_CLIENT_IPS[[:space:]]*=[[:space:]]*(.*)$/\1/p' "$INSTALL_DIR/.env" | tail -n1 | tr -d '[:space:]' | sed "s/[\"']//g")"
-if [[ -z "$allowed_client_ips" ]]; then
-    printf 'ALLOWED_CLIENT_IPS is empty; only loopback clients can access the panel.\n'
+initial_credentials=""
+service_initialized=false
+if command -v journalctl >/dev/null 2>&1; then
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        service_logs="$(journalctl -u "$SERVICE_NAME" --since "$service_start_time" -o cat --no-pager 2>/dev/null || true)"
+        initial_credentials="$(printf '%s\n' "$service_logs" | grep -F '已创建初始管理员账号' | tail -n1 || true)"
+        if grep -Fq '数据库初始化成功' <<<"$service_logs"; then
+            service_initialized=true
+            break
+        fi
+        if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+            break
+        fi
+        sleep 1
+    done
 fi
 
-if command -v journalctl >/dev/null 2>&1; then
-    initial_credentials="$(journalctl -u "$SERVICE_NAME" --since "$service_start_time" -o cat --no-pager 2>/dev/null | grep -F '已创建初始管理员账号' || true)"
-    if [[ -n "$initial_credentials" ]]; then
-        if [[ "$ui_language" == "zh" ]]; then
-            printf '\n初始管理员凭据（请妥善保存）：\n%s\n' "$initial_credentials"
-        else
-            printf '\nInitial administrator credentials (store them securely):\n%s\n' "$initial_credentials"
-        fi
+say '\nSubLinkX 已安装并运行。\n' '\nSubLinkX is installed and running.\n'
+say '面板地址：http://<服务器 IP>:8000（默认端口，可在 db/config.yaml 中配置）\n' 'Panel: http://<server-ip>:8000 (default; configured in db/config.yaml)\n'
+say '服务状态：systemctl status %s\n' 'Service status: systemctl status %s\n' "$SERVICE_NAME"
+say '服务日志：journalctl -u %s -f\n' 'Service logs: journalctl -u %s -f\n' "$SERVICE_NAME"
+say '安装目录：%s\n' 'Installation directory: %s\n' "$INSTALL_DIR"
+allowed_client_ips="$(sed -nE 's/^[[:space:]]*ALLOWED_CLIENT_IPS[[:space:]]*=[[:space:]]*(.*)$/\1/p' "$INSTALL_DIR/.env" | tail -n1 | tr -d '[:space:]' | sed "s/[\"']//g")"
+if [[ -z "$allowed_client_ips" ]]; then
+    say 'ALLOWED_CLIENT_IPS 为空，仅允许本机访问面板。\n' 'ALLOWED_CLIENT_IPS is empty; only loopback clients can access the panel.\n'
+fi
+
+if [[ -n "$initial_credentials" ]]; then
+    if [[ "$ui_language" == "zh" ]]; then
+        printf '\n初始管理员凭据（请妥善保存）：\n%s\n' "$initial_credentials"
     else
-        if [[ "$ui_language" == "zh" ]]; then
-            printf '未在本次启动日志中发现初始密码。首次启动时可用以下命令查看：journalctl -u %s -n 100 --no-pager\n' "$SERVICE_NAME"
-        else
-            printf 'If this is the first startup, retrieve the generated admin password with: journalctl -u %s -n 100 --no-pager\n' "$SERVICE_NAME"
-        fi
+        printf '\nInitial administrator credentials (store them securely):\n%s\n' "$initial_credentials"
+    fi
+elif [[ "$service_initialized" == true ]]; then
+    if [[ "$ui_language" == "zh" ]]; then
+        printf '数据库中已有管理员账号，未生成新密码。请使用原密码登录；如已忘记，请从服务菜单选择“重置管理员账号”。\n'
+    else
+        printf 'An administrator account already exists, so no new password was generated. Use the existing password or reset it from the service menu if needed.\n'
+    fi
+else
+    if [[ "$ui_language" == "zh" ]]; then
+        printf '服务已启动，但未能确认数据库初始化完成，请检查服务状态后重试安装器。\n'
+    else
+        printf 'The service started, but database initialization could not be confirmed. Check the service status and rerun the installer.\n'
     fi
 fi
