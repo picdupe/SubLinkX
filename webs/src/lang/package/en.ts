@@ -15,7 +15,6 @@ export default {
   },
   // 登录页面国际化
   login: {
-    subtitle: "Sign in to manage your nodes and subscriptions",
     username: "Username",
     password: "Password",
     login: "Login",

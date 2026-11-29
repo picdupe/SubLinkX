@@ -14,10 +14,7 @@
     <!-- 登录表单 -->
     <el-card class="login-card w-100 <sm:w-85">
       <div class="text-center relative">
-        <div class="brand-mark">S</div>
-        <p class="login-eyebrow">SECURE SUBSCRIPTION MANAGEMENT</p>
         <h2>{{ defaultSettings.title }}</h2>
-        <p class="login-subtitle">{{ $t('login.subtitle') }}</p>
         <el-tag class="version-tag">{{ version }}</el-tag>
       </div>
 
@@ -303,10 +300,7 @@ onMounted(() => {
 
 	:deep(.el-card__body) { padding: 18px 16px 22px; }
 	h2 { margin: 6px 0 0; color: #172033; font-size: 27px; font-weight: 720; letter-spacing: -.04em; }
-	.login-eyebrow { margin: 18px 0 0; color: #2488ee; font-size: 10px; font-weight: 750; letter-spacing: .16em; }
-	.login-subtitle { margin: 9px 0 0; color: #718096; font-size: 13px; }
 	.version-tag { position: absolute; top: 0; right: 0; border-color: #b9dcff; background: #eaf4ff; color: #2488ee; }
-	.brand-mark { display: grid; width: 54px; height: 54px; place-items: center; margin: 0 auto; border: 1px solid rgb(255 255 255 / 90%); border-radius: var(--app-radius); background: linear-gradient(145deg, #68b5ff, #409eff); box-shadow: 0 10px 24px rgb(64 158 255 / 28%), inset 0 1px 0 rgb(255 255 255 / 50%); color: white; font-size: 24px; font-weight: 750; }
 }
 
 .login-form { padding: 28px 10px 8px; }
