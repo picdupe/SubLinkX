@@ -1,119 +1,159 @@
+# SubLinkX
+
 <div align="center">
-<img src="webs/src/assets/logo.png" width="150px" height="150px" />
+  <img src="webs/src/assets/logo.png" width="150" height="150" alt="SubLinkX logo" />
 </div>
 
 <div align="center">
-    <img src="https://img.shields.io/badge/Vue-5.0.8-brightgreen.svg"/>
-    <img src="https://img.shields.io/badge/Go-1.22.0-green.svg"/>
-    <img src="https://img.shields.io/badge/Element Plus-2.6.1-blue.svg"/>
-    <img src="https://img.shields.io/badge/license-MIT-green.svg"/>
-    <a href="https://t.me/+u6gLWF0yP5NiZWQ1" target="_blank">
-        <img src="https://img.shields.io/badge/TG-交流群-orange.svg"/>
-    </a>
-    <div align="center"> <a href="README.md">中文<a> | English</div>
+  <img src="https://img.shields.io/badge/Vue-3.5.45-brightgreen.svg" alt="Vue 3.5.45" />
+  <img src="https://img.shields.io/badge/Go-1.22.0-blue.svg" alt="Go 1.22.0" />
+  <img src="https://img.shields.io/badge/Element%20Plus-2.14.8-409eff.svg" alt="Element Plus 2.14.8" />
+  <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT license" />
 </div>
-## [Project Information]
 
-Project based on sublink project secondary development: https://github.com/jaaksii/sublink
+<div align="center"><a href="README.md">中文</a> | English</div>
 
-Front-end based on: https://github.com/youlaitech/vue3-element-admin
+SubLinkX is a self-hosted panel for proxy nodes, subscriptions, templates, and relay routes. The backend uses Go; the UI uses Vue 3; data is stored in SQLite.
 
-Backend using go+gin+gorm
+## Project origins
 
-Default account admin password 123456 self-modification
+This project is forked from [gooaclok819/sublinkX](https://github.com/gooaclok819/sublinkX). The admin UI is based on [vue3-element-admin](https://github.com/youlaitech/vue3-element-admin).
 
-Because of the rewrite there are still a lot of layout structure and a little less functionality
+## Project features
 
-## [Project Features]
+- Manage nodes, groups, subscriptions, and Clash output templates.
+- Generate Clash, Surge, or V2Ray client configurations for subscriptions.
+- V2Ray output is a Base64-encoded universal node list. Clash supports SS, SSR, Trojan, VMess, VLESS, Hysteria, Hysteria2, and TUIC; Surge supports SS, VMess, Trojan, Hysteria2, and TUIC.
+- Manage relay servers and routes. A relay Agent runs on each relay host and communicates with the panel.
+- Chinese and English UI, password changes, access records, and client source IP restrictions.
+- Configure CORS, trusted proxies, and client IP allowlists through environment variables.
 
-High degree of freedom and security, the ability to record access to the subscription, easy configuration
+## Preview
 
-Binary compilation without Docker container.
+![SubLinkX dashboard](webs/src/assets/1.png)
+![SubLinkX management](webs/src/assets/2.png)
 
-Currently only supports the client: v2ray clash surge
+## Current version
 
-v2ray is a base64 universal format
+#### Backend updates
 
-clash supported protocols: ss ssr trojan vmess vless hy hy2 tuic
+1. The backend uses Go, Gin, GORM, and SQLite. It runs as a binary or in Docker.
+2. Node, subscription, and template management supports groups and output settings. The panel provides relay route management and Relay Agent APIs.
+3. Subscription tokens are stored as hashes. First startup generates an administrator password and writes it to the log.
 
-surge support protocol:ss trojan vmess hy2 tuic
+#### Frontend updates
 
-## [Project Preview]
+1. The Vue 3 and Element Plus UI includes node, subscription, template, relay, and settings pages.
+2. The UI provides Chinese and English language packs and a Vite development server.
 
-![1712594176714](webs/src/assets/1.png)
-![1712594176714](webs/src/assets/2.png)
+## Installation instructions
 
-## [Updated Description]
+### Linux
 
-####Backend Update
-
-1. Fix and refactor a large number of Node templates and the underlying code for new groupings
-
-2. Add grouping functionality to nodes
-
-3. Fix bug that subscription resolution is empty or etc
-
-####Front-end update
-
-1. Refactor front-end node page to add grouping function (temporarily only some simple functions)
-
-## [Installation instructions]
-### linux method:
-```
-curl -s -H “Cache-Control: no-cache” -H “Pragma: no-cache” https://raw.githubusercontent.com/gooaclok819/sublinkX/main/install.sh | sudo bash
-```
-
-```sublink``` Calls out the menu.
-
-Then just type in the install script
-
-### docker method:
-
-From the project directory, copy the environment template and configure the allowed panel origins:
-
-```
-cp .env.example .env
-```
-
-Then build and start the app with Docker Compose:
-
-```
-docker compose up -d --build
-```
-
-Compose persists the `db`, `template`, and `logs` directories. Check the service with `docker compose ps` and follow its logs with `docker compose logs -f sublink`.
-
-Set `CORS_ALLOWED_ORIGINS` to the exact origins allowed to make browser cross-origin requests. Separate multiple origins with commas:
-
-```env
-CORS_ALLOWED_ORIGINS=https://panel.example.com,http://192.168.1.50:8081
-```
-
-Include the scheme and non-default port. List each domain or IP separately; wildcards are not supported. Every request with an `Origin` header, including requests from the panel, must match the list. This is a browser CORS policy: it does not restrict clients that omit `Origin` and does not replace firewall or reverse-proxy source-IP rules. Configure network source restrictions at the firewall or reverse proxy. Apply changes with `docker compose up -d`.
-
-To run a published image directly on Linux, prepare `.env` and make the persistent directories writable by the container's default UID/GID `10001:10001` first:
+Run `install.sh` as root and choose source compilation or prebuilt installation. The installer detects and installs the required tools:
 
 ```sh
-mkdir -p db template logs
-sudo chown -R 10001:10001 db template logs
+curl -fsSL https://raw.githubusercontent.com/picdupe/SubLinkX/main/install.sh | sudo bash
 ```
 
-Then run:
+On a first install without `.env`, the installer prompts for the client IP allowlist. A blank value allows loopback clients only. The generated administrator password appears in the installation output. View service logs with `journalctl -u sublink`.
 
+Prebuilt packages are published for Linux amd64 and arm64 when a `v*.*.*` version tag is pushed.
+
+Run `sublink` to open the service manager, or use `systemctl` directly.
+
+## Quick start
+
+### Docker (Docker Compose)
+
+Requires Docker Engine and Docker Compose v2. Run from the repository root:
+
+```sh
+cp .env.example .env
+docker compose up -d
+docker compose logs -f sublink
 ```
-docker run --name sublinkx -p 8000:8000 --env-file .env \
-  -v $PWD/db:/app/db -v $PWD/template:/app/template -v $PWD/logs:/app/logs \
-  -d jaaksi/sublinkx
+
+To run the published image without Compose, create `.env` and persistent directories, then pull and start it. On Linux, UID/GID `10001:10001` must be able to write to these directories:
+
+```sh
+mkdir -p db logs template
+sudo chown -R 10001:10001 db logs template
+docker pull ghcr.io/picdupe/sublinkx:latest
+docker run -d --name SubLinkX --user 10001:10001 -p 8000:8000 --env-file .env \
+  -v "$PWD/db:/app/db" -v "$PWD/template:/app/template" -v "$PWD/logs:/app/logs" \
+  --restart unless-stopped ghcr.io/picdupe/sublinkx:latest
 ```
 
-To support the development of my project, I plan to apply for a free VPS offered by ZMTO. My project currently involves Docker image support for multiple My project currently involves Docker image support for multiple architectures (arm64 and amd64), as well as automation for building and pushing. Therefore, I am requesting a 4-core, 8GB RAM Ubuntu VPS with root access.
+To build a local image from source, run `docker build -t sublinkx:latest .`.
 
-Thank you to the ZTMO team for your support. I look forward to leveraging this VPS to optimize my project's performance and development efficiency. have any questions or suggestions regarding my project, feel free to open an issue, and I will do my best to improve and optimize it.
+### Backend development
 
-Thank you for your attention and support!
+Requires Go 1.22 or later. Run from the repository root:
 
-Feel free to adjust any details as needed!
+```sh
+go mod download
+go run . run -port 8000
+```
 
-## Stargazers over time
-[![Stargazers over time](https://starchart.cc/gooaclok819/sublinkX.svg?variant=adaptive)](https://starchart.cc/gooaclok819/sublinkX)
+Build and run the binary:
+
+```sh
+go build -o sublinkx .
+./sublinkx run -port 8000
+```
+
+On Windows, run `sublinkx.exe`. Without a subcommand, the application uses the port in `db/config.yaml`.
+
+### Frontend development
+
+Requires Node.js 18 or later and pnpm. In another terminal, run:
+
+```sh
+cd webs
+pnpm install
+pnpm dev
+```
+
+Vite listens on port `8081` and proxies API requests to `http://localhost:8000` by default. Set `VITE_APP_PORT` and `VITE_APP_API_URL` in `webs/.env.development`. Build with `pnpm build`; the Go service serves frontend assets from `static`.
+
+## First login
+
+On first startup, the application creates `admin` and prints a randomly generated password in the backend log. Change it after signing in.
+
+```sh
+docker compose logs sublink
+```
+
+For a systemd installation, use `journalctl -u sublink -n 100 --no-pager` to view the password and startup logs.
+
+## Environment variables
+
+Configure `.env` in the repository root. Compose passes its variables to the container; local Go runs read the file from the current directory.
+
+| Variable | Purpose |
+| --- | --- |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated browser Origins allowed to call the API. Include the scheme and any non-default port. Wildcards are not supported. |
+| `TRUSTED_PROXIES` | Trusted reverse proxy or CDN IP/CIDR list. Forwarded headers are used to determine the client IP only when the direct peer is trusted. |
+| `ALLOWED_CLIENT_IPS` | Client source IP/CIDR allowlist. When empty, only loopback clients are allowed. |
+| `SUBLINK_UID`, `SUBLINK_GID` | UID/GID for the Docker process; both default to `10001`. |
+
+`TRUSTED_PROXIES` identifies trusted proxies; `ALLOWED_CLIENT_IPS` restricts client addresses. Behind a CDN or reverse proxy, add the direct proxy address seen by the application to `TRUSTED_PROXIES` and configure it to forward a supported client IP header. For cross-origin browser access, add the site Origin to `CORS_ALLOWED_ORIGINS`.
+
+## Data and backups
+
+- `db/sublink.db`: SQLite database containing accounts, nodes, subscriptions, and relay management data.
+- `db/config.yaml`: server port and runtime configuration.
+- `template/`: subscription output templates.
+- `logs/`: application logs.
+
+Back up `db/` and custom templates before upgrading. Database migrations run at startup.
+
+## Subscription links
+
+Subscription URLs use the `/c/` path and include an access token and client type. Keep tokens private.
+
+## License
+
+[MIT](LICENSE)
 
