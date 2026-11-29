@@ -41,8 +41,7 @@ change_username() {
     local username
     read -r -p "$(say '新用户名：' 'New username: ')" username || return 0
     if [[ -z "$username" ]]; then
-        say '用户名不能为空。\n' 'Username cannot be empty.\n' >&2
-        return 1
+        return 2
     fi
     if (cd -- "$INSTALL_DIR" && "$BIN" setting -username "$username"); then
         say '用户名已更新。\n' 'Username updated.\n'
@@ -56,8 +55,15 @@ change_password() {
     local password confirmation password_bytes
     read -r -s -p "$(say '新密码：' 'New password: ')" password || return 0
     printf '\n'
+    if [[ -z "$password" ]]; then
+        return 2
+    fi
     read -r -s -p "$(say '确认新密码：' 'Confirm new password: ')" confirmation || return 0
     printf '\n'
+    if [[ -z "$confirmation" ]]; then
+        unset password confirmation
+        return 2
+    fi
     if [[ "$password" != "$confirmation" ]]; then
         say '两次输入的密码不一致。\n' 'Passwords do not match.\n' >&2
         unset password confirmation
@@ -165,6 +171,9 @@ update_env_setting() {
 change_port() {
     local port service_backup service_tmp service_was_active=false
     read -r -p "$(say '新端口（1-65535）：' 'New port (1-65535): ')" port || return 0
+    if [[ -z "$port" ]]; then
+        return 2
+    fi
     if [[ ! "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
         say '端口无效，请输入 1 到 65535。\n' 'Invalid port. Enter 1 to 65535.\n' >&2
         return 1
@@ -217,8 +226,9 @@ change_port() {
 }
 
 configure_menu() {
-    local option value
+    local option value result pause_after_action
     while true; do
+        pause_after_action=true
         say '\n修改配置\n' '\nConfigure settings\n'
         say '0. 返回\n' '0. Back\n'
         say '1. 修改用户\n' '1. Change username\n'
@@ -229,24 +239,43 @@ configure_menu() {
         read -r -p "$(say '请输入选项：' 'Choose an option: ')" option || return 0
         case "$option" in
             0) return 0 ;;
-            1) change_username || true ;;
-            2) change_password || true ;;
-            3) change_port || true ;;
+            1)
+                if change_username; then :; else
+                    result=$?
+                    if ((result == 2)); then pause_after_action=false; fi
+                fi
+                ;;
+            2)
+                if change_password; then :; else
+                    result=$?
+                    if ((result == 2)); then pause_after_action=false; fi
+                fi
+                ;;
+            3)
+                if change_port; then :; else
+                    result=$?
+                    if ((result == 2)); then pause_after_action=false; fi
+                fi
+                ;;
             4)
                 read -r -p "$(say '允许访问的客户端 IP/CIDR（逗号分隔）：' 'Allowed client IPs/CIDRs (comma-separated): ')" value || value=""
                 if [[ -n "$value" ]]; then
                     update_env_setting ALLOWED_CLIENT_IPS "$value" || true
+                else
+                    pause_after_action=false
                 fi
                 ;;
             5)
                 read -r -p "$(say '面板访问入口 Origin（完整 URL，多个用逗号分隔）：' 'Panel access origins (full Origins, comma-separated): ')" value || value=""
                 if [[ -n "$value" ]]; then
                     update_env_setting CORS_ALLOWED_ORIGINS "$value" || true
+                else
+                    pause_after_action=false
                 fi
                 ;;
             *) say '无效选项。\n' 'Unknown option.\n' >&2 ;;
         esac
-        pause
+        if [[ "$pause_after_action" == true ]]; then pause; fi
     done
 }
 
