@@ -232,6 +232,37 @@ menu_backup_path=""
 service_file_tmp=""
 menu_path_tmp=""
 
+detect_panel_origins() {
+    local line index interface address panel_port="8000"
+    local config_file="$INSTALL_DIR/db/config.yaml"
+    local -a addresses=("http://localhost:8000" "http://127.0.0.1:8000")
+
+    if [[ -r "$config_file" ]]; then
+        panel_port="$(sed -nE 's/^[[:space:]]*port:[[:space:]]*([0-9]+).*$/\1/p' "$config_file" | tail -n1)"
+        [[ "$panel_port" =~ ^[0-9]+$ ]] || panel_port="8000"
+        addresses=("http://localhost:${panel_port}" "http://127.0.0.1:${panel_port}")
+    fi
+
+    while IFS= read -r line; do
+        read -r index interface _ address _ <<<"$line"
+        interface="${interface%%@*}"
+        case "$interface" in
+            docker*|br-*|veth*|virbr*|cni*|flannel*|podman*) continue ;;
+        esac
+        address="${address%%/*}"
+        case "$address" in
+            ""|127.*|169.254.*) continue ;;
+        esac
+        case " ${addresses[*]} " in
+            *"http://${address}:${panel_port}"*) ;;
+            *) addresses+=("http://${address}:${panel_port}") ;;
+        esac
+    done < <(ip -o -4 addr show scope global 2>/dev/null || true)
+
+    local IFS=,
+    printf '%s\n' "${addresses[*]}"
+}
+
 atomic_install() {
     local source="$1"
     local destination="$2"
@@ -519,6 +550,24 @@ else
         say '尚未设置 ALLOWED_CLIENT_IPS；配置 %s/.env 前将阻止远程客户端访问。\n' 'ALLOWED_CLIENT_IPS is unset; remote clients will be blocked until you configure %s/.env.\n' "$INSTALL_DIR" >&2
     fi
 fi
+
+if ! grep -q '^CORS_ALLOWED_ORIGINS=' "$env_file_tmp" || [[ -z "$(sed -nE 's/^CORS_ALLOWED_ORIGINS=(.*)$/\1/p' "$env_file_tmp" | tail -n1)" ]]; then
+    default_panel_origins="$(detect_panel_origins)"
+    panel_origins="$default_panel_origins"
+    if [[ -r /dev/tty ]]; then
+        say '检测到的默认面板入口：%s\n' 'Detected default panel origins: %s\n' "$default_panel_origins" >/dev/tty
+        say '面板访问入口（完整 Origin，多个用逗号分隔；留空使用默认值）：' 'Panel access origins (full Origins, comma-separated; press Enter to use defaults): ' >/dev/tty
+        IFS= read -r configured_panel_origins </dev/tty || configured_panel_origins=""
+        [[ -z "$configured_panel_origins" ]] || panel_origins="$configured_panel_origins"
+    fi
+    escaped_panel_origins="$(printf '%s' "$panel_origins" | sed 's/[\\&|]/\\&/g')"
+    if grep -q '^CORS_ALLOWED_ORIGINS=' "$env_file_tmp"; then
+        sed -i "s|^CORS_ALLOWED_ORIGINS=.*|CORS_ALLOWED_ORIGINS=$escaped_panel_origins|" "$env_file_tmp"
+    else
+        printf 'CORS_ALLOWED_ORIGINS=%s\n' "$panel_origins" >>"$env_file_tmp"
+    fi
+fi
+
 chmod 0600 "$env_file_tmp"
 if grep -q '^SUBLINK_LANG=' "$env_file_tmp"; then
     sed -i "s/^SUBLINK_LANG=.*/SUBLINK_LANG=$ui_language/" "$env_file_tmp"

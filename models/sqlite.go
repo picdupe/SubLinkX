@@ -18,9 +18,9 @@ func InitSqlite() error {
 	return initSqlite(true)
 }
 
-func InitSqliteForUserReset() error {
+func InitSqliteForUserUpdate() error {
 	if err := ConfigInit(); err != nil {
-		return fmt.Errorf("initialize configuration for administrator reset: %w", err)
+		return fmt.Errorf("initialize configuration for administrator update: %w", err)
 	}
 	return initSqlite(false)
 }

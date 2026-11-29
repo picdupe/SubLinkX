@@ -8,38 +8,29 @@ import (
 	"gorm.io/gorm"
 )
 
-// 重置默认用户
-func ValidateResetUser(username string, password string) error {
-	if username == "" || password == "" {
-		return fmt.Errorf("username and password are required")
+func UpdateAdminAccount(username string, password string) error {
+	if username == "" && password == "" {
+		return fmt.Errorf("username or password is required")
 	}
-	if len(password) < 8 || len(password) > 72 {
+	if password != "" && (len(password) < 8 || len(password) > 72) {
 		return fmt.Errorf("password must be between 8 and 72 bytes")
 	}
-	return nil
-}
 
-func ResetUser(username string, password string) error {
-	if err := ValidateResetUser(username, password); err != nil {
-		return err
+	var user models.User
+	if err := models.DB.First(&user).Error; err != nil {
+		return fmt.Errorf("find administrator account: %w", err)
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return err
+
+	updates := map[string]any{"token_version": gorm.Expr("token_version + 1")}
+	if username != "" {
+		updates["username"] = username
 	}
-	user := &models.User{Username: username, Password: string(hash), Role: "admin", Nickname: "管理员"}
-	if err := models.DB.Transaction(func(tx *gorm.DB) error {
-		var maxTokenVersion int64
-		if err := tx.Model(&models.User{}).Select("COALESCE(MAX(token_version), 0)").Scan(&maxTokenVersion).Error; err != nil {
+	if password != "" {
+		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+		if err != nil {
 			return err
 		}
-		user.TokenVersion = maxTokenVersion + 1
-		if err := tx.Where("1 = 1").Delete(&models.User{}).Error; err != nil {
-			return err
-		}
-		return tx.Create(user).Error
-	}); err != nil {
-		return err
+		updates["password"] = string(hash)
 	}
-	return nil
+	return models.DB.Model(&user).Updates(updates).Error
 }

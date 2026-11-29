@@ -111,14 +111,14 @@ func main() {
 			}
 			password = string(passwordBytes)
 		}
-		if err := settings.ValidateResetUser(username, password); err != nil {
-			log.Fatalf("invalid administrator credentials: %v", err)
+		if username == "" && password == "" {
+			log.Fatal("provide a username or password to update")
 		}
-		if err := models.InitSqliteForUserReset(); err != nil {
-			log.Fatalf("initialize database for administrator reset: %v", err)
+		if err := models.InitSqliteForUserUpdate(); err != nil {
+			log.Fatalf("initialize database for administrator update: %v", err)
 		}
-		if err := settings.ResetUser(username, password); err != nil {
-			log.Fatalf("reset administrator account: %v", err)
+		if err := settings.UpdateAdminAccount(username, password); err != nil {
+			log.Fatalf("update administrator account: %v", err)
 		}
 		return
 	}
