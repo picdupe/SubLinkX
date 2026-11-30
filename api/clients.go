@@ -132,7 +132,7 @@ func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, err
 		if !ok {
 			continue
 		}
-		displayName := strings.TrimSpace(landing.Name + " " + route.Name)
+		displayName := strings.TrimSpace(landing.Name + " | " + route.Name)
 		link, err := services.BuildRelaySubscriptionLink(landing.Link, server.PublicHost, route.ListenPort, displayName, route.Protocol)
 		if err != nil {
 			return nil, nil, fmt.Errorf("派生中转线路 %q 失败: %w", route.Name, err)

@@ -122,7 +122,7 @@ function relayRouteLabel(route: RelayRoute) {
 }
 function relayNodeName(route: RelayRoute) {
   const landingNode = NodesList.value.find((item) => item.ID === route.landing_node_id)
-  return `${landingNode?.Name || `#${route.landing_node_id}`} ${route.name}`.trim()
+  return `${landingNode?.Name || `#${route.landing_node_id}`} | ${route.name}`.trim()
 }
 function removeRelayRoute(routeID: number) {
   const route = relayRouteList.value.find((item) => Number(item.ID) === Number(routeID))
