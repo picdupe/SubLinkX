@@ -30,6 +30,10 @@ func RenderRelayConfig(db *gorm.DB, serverID uint) (string, error) {
 		if route.Protocol != "tcp" && route.Protocol != "udp" {
 			return "", fmt.Errorf("route %d uses unsupported protocol %q", route.ID, route.Protocol)
 		}
+		listenHost := strings.TrimSpace(route.ListenAddress)
+		if listenHost == "" {
+			listenHost = "0.0.0.0"
+		}
 		var landing models.Node
 		if err := db.First(&landing, "id = ?", route.LandingNodeID).Error; err != nil {
 			return "", fmt.Errorf("route %d landing node is unavailable: %w", route.ID, err)
@@ -50,11 +54,23 @@ func RenderRelayConfig(db *gorm.DB, serverID uint) (string, error) {
 			return "", fmt.Errorf("route %d target rejected: %w", route.ID, err)
 		}
 		if route.Protocol == "udp" {
-			fmt.Fprintf(&output, "# SUBLINKX-UDP-ROUTE\t%s\t%d\t%s\t%d\n", route.ListenAddress, route.ListenPort, addresses[0].String(), port)
+			if listenHost == "0.0.0.0" {
+				fmt.Fprintf(&output, "# SUBLINKX-UDP-ROUTE\t0.0.0.0\t%d\t%s\t%d\n", route.ListenPort, addresses[0].String(), port)
+				fmt.Fprintf(&output, "# SUBLINKX-UDP-ROUTE\t::\t%d\t%s\t%d\n", route.ListenPort, addresses[0].String(), port)
+			} else {
+				fmt.Fprintf(&output, "# SUBLINKX-UDP-ROUTE\t%s\t%d\t%s\t%d\n", listenHost, route.ListenPort, addresses[0].String(), port)
+			}
 			continue
 		}
-		listenAddress := net.JoinHostPort(route.ListenAddress, strconv.Itoa(int(route.ListenPort)))
-		fmt.Fprintf(&output, "frontend sublinkx_relay_in_%d\n    bind %s\n    mode tcp\n    default_backend sublinkx_relay_out_%d\n\n", route.ID, listenAddress, route.ID)
+		listenAddress := net.JoinHostPort(listenHost, strconv.Itoa(int(route.ListenPort)))
+		fmt.Fprintf(&output, "frontend sublinkx_relay_in_%d\n", route.ID)
+		if listenHost == "0.0.0.0" {
+			ipv6ListenAddress := net.JoinHostPort("::", strconv.Itoa(int(route.ListenPort)))
+			fmt.Fprintf(&output, "    bind %s\n    bind %s v6only\n", listenAddress, ipv6ListenAddress)
+		} else {
+			fmt.Fprintf(&output, "    bind %s\n", listenAddress)
+		}
+		fmt.Fprintf(&output, "    mode tcp\n    default_backend sublinkx_relay_out_%d\n\n", route.ID)
 		fmt.Fprintf(&output, "backend sublinkx_relay_out_%d\n    mode tcp\n", route.ID)
 		for index, address := range addresses {
 			targetAddress := net.JoinHostPort(address.String(), strconv.Itoa(port))
