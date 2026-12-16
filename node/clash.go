@@ -211,6 +211,15 @@ func EncodeClashWithNames(urls, names []string, sqlconfig SqlConfig) ([]byte, er
 				Udp:              sqlconfig.Udp,
 				Skip_cert_verify: sqlconfig.Cert,
 			}
+			if tls {
+				vmessproxy.Servername = strings.TrimSpace(vmess.Sni)
+				vmessproxy.Client_fingerprint = strings.TrimSpace(vmess.Fp)
+				for _, protocol := range strings.Split(vmess.Alpn, ",") {
+					if protocol = strings.TrimSpace(protocol); protocol != "" {
+						vmessproxy.Alpn = append(vmessproxy.Alpn, protocol)
+					}
+				}
+			}
 			proxys = append(proxys, vmessproxy)
 		case Scheme == "vless":
 			vless, err := DecodeVLESSURL(link)

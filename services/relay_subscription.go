@@ -54,7 +54,7 @@ func BuildRelaySubscriptionLink(link, relayHost string, relayPort uint16, displa
 		u.Fragment = displayName
 		return u.String(), nil
 	case "vmess":
-		return relayVMessLink(link, relayHost, port, displayName)
+		return relayVMessLink(link, host, relayHost, port, displayName)
 	case "ss":
 		return relaySSLink(link, relayHost, port, displayName)
 	case "ssr":
@@ -64,11 +64,17 @@ func BuildRelaySubscriptionLink(link, relayHost string, relayPort uint16, displa
 	}
 }
 
-func relayVMessLink(link, relayHost, relayPort, displayName string) (string, error) {
+func relayVMessLink(link, landingHost, relayHost, relayPort, displayName string) (string, error) {
 	payload := node.Base64Decode(strings.TrimPrefix(link, "vmess://"))
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payload), &fields); err != nil {
 		return "", errors.New("invalid VMess link")
+	}
+	var tlsMode, serverName string
+	_ = json.Unmarshal(fields["tls"], &tlsMode)
+	_ = json.Unmarshal(fields["sni"], &serverName)
+	if tlsMode != "" && tlsMode != "none" && strings.TrimSpace(serverName) == "" {
+		fields["sni"], _ = json.Marshal(landingHost)
 	}
 	fields["add"], _ = json.Marshal(relayHost)
 	fields["port"], _ = json.Marshal(relayPort)
