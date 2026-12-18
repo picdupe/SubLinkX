@@ -45,7 +45,7 @@ service.interceptors.response.use(
     ElMessage.error(message);
     return Promise.reject(new Error(message));
   },
-  (error: any) => {
+  async (error: any) => {
     const response = error?.response;
     if (!response) {
       const message = t("errors.network");
@@ -55,13 +55,7 @@ service.interceptors.response.use(
     const { code, msg } = response.data || {};
     // 后端对过期或签名错误的 JWT 返回 HTTP 401。
     if (response.status === 401 || code === "A0230" || code === 401) {
-      localStorage.removeItem("accessToken");
-      const userStore = useUserStoreHook();
-      userStore.resetToken().finally(() => {
-        if (location.pathname !== "/login") {
-          location.href = "/login";
-        }
-      });
+      await useUserStoreHook().resetToken();
     } else {
       ElMessage.error(localizedResponseMessage(msg) || t("errors.system"));
     }

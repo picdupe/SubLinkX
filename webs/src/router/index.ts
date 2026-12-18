@@ -141,7 +141,9 @@ const router = createRouter({
  * 重置路由
  */
 export function resetRouter() {
-  router.replace({ path: "/login" });
+  if (router.currentRoute.value.path !== "/login") {
+    return router.replace({ path: "/login" });
+  }
 }
 
 export default router;
