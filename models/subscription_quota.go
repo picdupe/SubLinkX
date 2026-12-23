@@ -1,12 +1,13 @@
 package models
 
 type SubscriptionQuota struct {
-	Recovering         bool  `gorm:"not null;default:false" json:"recovering"`
-	TrafficUnavailable bool  `json:"traffic_unavailable"`
-	Provisioning       bool  `json:"provisioning"`
-	SubscriptionID     int   `gorm:"primaryKey;autoIncrement:false" json:"subscription_id"`
-	TotalBytes         int64 `json:"total_bytes"`
-	Exhausted          bool  `json:"exhausted"`
+	ActivationConfig   string `json:"-"`
+	Recovering         bool   `gorm:"not null;default:false" json:"recovering"`
+	TrafficUnavailable bool   `json:"traffic_unavailable"`
+	Provisioning       bool   `json:"provisioning"`
+	SubscriptionID     int    `gorm:"primaryKey;autoIncrement:false" json:"subscription_id"`
+	TotalBytes         int64  `json:"total_bytes"`
+	Exhausted          bool   `json:"exhausted"`
 }
 
 type SubscriptionClientBinding struct {

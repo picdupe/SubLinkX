@@ -163,6 +163,8 @@ function saveQuota() {
 }
 
 interface Sub {
+  managed_usage?: boolean
+  usage_pending?: boolean
   ID: number;
   Name: string;
   CreateDate: string;
@@ -219,6 +221,9 @@ const Surge = ref('')
 const subMode = ref<'add' | 'edit'>('add')
 const subTitle = computed(() => t(subMode.value === 'add' ? 'subscriptions.addTitle' : 'subscriptions.editTitle'))
 const manageUsage = ref(false)
+const alreadyManaged = ref(false)
+const usagePending = ref(false)
+const usageStatusLoading = ref(false)
 const creationKey = ref('')
 const pendingCreationKey = 'sublinkx.pendingSubscriptionCreation'
 const hasPendingCreation = ref(false)
@@ -231,21 +236,27 @@ const creationQuotaUnit = ref(defaultQuotaUnit)
 const Subname = ref('')
 const oldSubname = ref('')
 const dialogVisible = ref(false)
+let editRequestVersion = 0
+let editStatusRequest: AbortController | undefined
+watch(dialogVisible, (visible) => {
+  if (!visible) {
+    editRequestVersion++
+    editStatusRequest?.abort()
+  }
+}, { flush: 'sync' })
 const table = ref()
 const NodesList = ref<Node[]>([])
 const relayRouteList = ref<RelayRoute[]>([])
 const relayServerList = ref<RelayServer[]>([])
 // The picker controls route matching. The final original-node list can be
 // edited independently; removing a picker selection removes dependent relays.
-const value1 = ref<string[]>([])
-const selectedOutputNodeNames = ref<string[]>([])
-const previousSourceNodeNames = ref<string[]>([])
+const selectedSourceNodeIDs = ref<number[]>([])
+const selectedOutputNodeIDs = ref<number[]>([])
+const previousSourceNodeIDs = ref<number[]>([])
 const selectedRelayRouteIDs = ref<number[]>([])
-const selectedNodeIDs = computed(() => new Set(
-  NodesList.value.filter((item) => value1.value.includes(item.Name)).map((item) => item.ID)
-))
+const selectedNodeIDs = computed(() => new Set(selectedSourceNodeIDs.value))
 const canManageUsage = computed(() => {
-  const direct = selectedOutputNodeNames.value.map(name => NodesList.value.find(node => node.Name === name))
+  const direct = selectedOutputNodeIDs.value.map(id => NodesList.value.find(node => node.ID === id))
   const relay = selectedRelayRouteIDs.value.map(id => {
     const route = relayRouteList.value.find(item => Number(item.ID) === Number(id))
     return NodesList.value.find(node => Number(node.ID) === Number(route?.landing_node_id))
@@ -254,7 +265,7 @@ const canManageUsage = computed(() => {
   return selected.length > 0 && selected.every(node => node?.managed === true)
 })
 const canConfigureRealityKem = computed(() => NodesList.value.some((item) => {
-  const includedByOriginal = selectedOutputNodeNames.value.includes(item.Name)
+  const includedByOriginal = selectedOutputNodeIDs.value.includes(item.ID)
   const includedByRelay = selectedRelayRouteIDs.value.some((routeID) => {
     const route = relayRouteList.value.find((candidate) => Number(candidate.ID) === Number(routeID))
     return Number(route?.landing_node_id) === Number(item.ID)
@@ -301,48 +312,36 @@ function relayNodeName(route: RelayRoute) {
 function removeRelayRoute(routeID: number) {
   const route = relayRouteList.value.find((item) => Number(item.ID) === Number(routeID))
   selectedRelayRouteIDs.value = selectedRelayRouteIDs.value.filter((id) => Number(id) !== Number(routeID))
-  if (route) {
-    const landingNode = NodesList.value.find((node) => Number(node.ID) === Number(route.landing_node_id))
-    if (landingNode) pruneUnusedOriginalSelections([landingNode.Name])
-  }
+  if (route) pruneUnusedOriginalSelections([route.landing_node_id])
 }
-function removeRelayRoutesForOriginalNodes(nodeNames: string[]) {
-  const nodeIDs = new Set(NodesList.value
-    .filter((node) => nodeNames.includes(node.Name))
-    .map((node) => Number(node.ID)))
-  if (nodeIDs.size === 0) return
+function removeRelayRoutesForOriginalNodes(nodeIDs: number[]) {
   selectedRelayRouteIDs.value = selectedRelayRouteIDs.value.filter((routeID) => {
-    const route = relayRouteList.value.find((item) => Number(item.ID) === Number(routeID))
-    return !route || !nodeIDs.has(Number(route.landing_node_id))
+    const route = relayRouteList.value.find((item) => item.ID === routeID)
+    return !route || !nodeIDs.includes(route.landing_node_id)
   })
 }
-function removeOriginalNode(nodeName: string) {
-  selectedOutputNodeNames.value = selectedOutputNodeNames.value.filter((name) => name !== nodeName)
-  pruneUnusedOriginalSelections([nodeName])
+function removeOriginalNode(nodeID: number) {
+  selectedOutputNodeIDs.value = selectedOutputNodeIDs.value.filter((id) => id !== nodeID)
+  pruneUnusedOriginalSelections([nodeID])
 }
-function pruneUnusedOriginalSelections(nodeNames: string[]) {
-  const unusedNames = nodeNames.filter((nodeName) => {
-    if (selectedOutputNodeNames.value.includes(nodeName)) return false
-    const node = NodesList.value.find((item) => item.Name === nodeName)
-    if (!node) return true
-    return !selectedRelayRouteIDs.value.some((routeID) => {
-      const route = relayRouteList.value.find((item) => Number(item.ID) === Number(routeID))
-      return Number(route?.landing_node_id) === Number(node.ID)
-    })
-  })
-  if (unusedNames.length === 0) return
-  value1.value = value1.value.filter((name) => !unusedNames.includes(name))
-  previousSourceNodeNames.value = previousSourceNodeNames.value.filter((name) => !unusedNames.includes(name))
+function pruneUnusedOriginalSelections(nodeIDs: number[]) {
+  const unusedIDs = nodeIDs.filter((id) =>
+    !selectedOutputNodeIDs.value.includes(id) &&
+    !selectedRelayRoutes.value.some((route) => route.landing_node_id === id)
+  )
+  if (unusedIDs.length === 0) return
+  selectedSourceNodeIDs.value = selectedSourceNodeIDs.value.filter((id) => !unusedIDs.includes(id))
+  previousSourceNodeIDs.value = previousSourceNodeIDs.value.filter((id) => !unusedIDs.includes(id))
 }
-function syncSelectedOriginalNodes(nodeNames: string[]) {
-  const addedNames = nodeNames.filter((name) => !previousSourceNodeNames.value.includes(name))
-  const removedNames = previousSourceNodeNames.value.filter((name) => !nodeNames.includes(name))
-  selectedOutputNodeNames.value = [
-    ...selectedOutputNodeNames.value.filter((name) => !removedNames.includes(name)),
-    ...addedNames.filter((name) => !selectedOutputNodeNames.value.includes(name)),
+function syncSelectedOriginalNodes(nodeIDs: number[]) {
+  const addedIDs = nodeIDs.filter((id) => !previousSourceNodeIDs.value.includes(id))
+  const removedIDs = previousSourceNodeIDs.value.filter((id) => !nodeIDs.includes(id))
+  selectedOutputNodeIDs.value = [
+    ...selectedOutputNodeIDs.value.filter((id) => !removedIDs.includes(id)),
+    ...addedIDs.filter((id) => !selectedOutputNodeIDs.value.includes(id)),
   ]
-  removeRelayRoutesForOriginalNodes(removedNames)
-  previousSourceNodeNames.value = [...nodeNames]
+  removeRelayRoutesForOriginalNodes(removedIDs)
+  previousSourceNodeIDs.value = [...nodeIDs]
 }
 const checkList = ref<string[]>([]) // 配置列表
 const iplogsdialog = ref(false)
@@ -396,11 +395,18 @@ async function cancelPendingCreation() {
 }
 
 const addSubs = async ()=>{
-  if (savingSubscription.value) return
-  if (subMode.value === 'add' && manageUsage.value && !canManageUsage.value) {
+  if (savingSubscription.value || usageStatusLoading.value || usagePending.value) return
+  const enableUsage = manageUsage.value && !alreadyManaged.value
+  if (enableUsage && !canManageUsage.value) {
     ElMessage.warning(t('subscriptions.managedNodesRequired'))
     return
   }
+  const total = quotaBytes(creationQuotaAmount.value, creationQuotaUnit.value, 1)
+  if (enableUsage && total === undefined) {
+    ElMessage.warning(t('subscriptions.invalidQuota'))
+    return
+  }
+  const editorVersion = editRequestVersion
   savingSubscription.value = true
   try {
     const config = JSON.stringify({
@@ -412,19 +418,14 @@ const addSubs = async ()=>{
 
   })
   if (subMode.value === 'add') {
-    const total = quotaBytes(creationQuotaAmount.value, creationQuotaUnit.value, 1)
-    if (manageUsage.value && total === undefined) {
-      ElMessage.warning(t('subscriptions.invalidQuota'))
-      return
-    }
     sessionStorage.setItem(pendingCreationKey, creationKey.value)
     hasPendingCreation.value = true
     await AddSub({
       config: config,
       name: Subname.value.trim(),
       creation_key: creationKey.value,
-      xpanel_usage: manageUsage.value ? JSON.stringify({ total_bytes: total }) : '',
-      nodes: selectedOutputNodeNames.value.join(','),
+      xpanel_usage: enableUsage ? JSON.stringify({ total_bytes: total }) : '',
+      node_ids: JSON.stringify(selectedOutputNodeIDs.value),
       relay_routes: selectedRelayRouteIDs.value.join(',')
     })
     sessionStorage.removeItem(pendingCreationKey)
@@ -433,9 +434,10 @@ const addSubs = async ()=>{
     ElMessage.success(t('subscriptions.addSuccess'));
   }else{
     await UpdateSub({
+      xpanel_usage: enableUsage ? JSON.stringify({ total_bytes: total }) : '',
       config: config,
       name: Subname.value.trim(),
-      nodes: selectedOutputNodeNames.value.join(','),
+      node_ids: JSON.stringify(selectedOutputNodeIDs.value),
       relay_routes: selectedRelayRouteIDs.value.join(','),
       oldname: oldSubname.value
     })
@@ -443,7 +445,7 @@ const addSubs = async ()=>{
     ElMessage.success(t('subscriptions.updateSuccess'));
   }
 
-    dialogVisible.value = false;
+    if (editorVersion === editRequestVersion) dialogVisible.value = false
   } finally {
     savingSubscription.value = false
   }
@@ -503,6 +505,9 @@ const handleAddSub = async ()=>{
   creationKey.value = pendingKey || newCreationKey()
   subMode.value = 'add'
   manageUsage.value = false
+  alreadyManaged.value = false
+  usagePending.value = false
+  usageStatusLoading.value = false
   creationQuotaAmount.value = undefined
   creationQuotaUnit.value = defaultQuotaUnit
   Subname.value = ''
@@ -511,15 +516,16 @@ const handleAddSub = async ()=>{
   Clash.value = './template/clash.yaml'
   Surge.value = './template/surge.conf'
   dialogVisible.value = true
-  value1.value = []
-  previousSourceNodeNames.value = []
-  selectedOutputNodeNames.value = []
+  selectedSourceNodeIDs.value = []
+  previousSourceNodeIDs.value = []
+  selectedOutputNodeIDs.value = []
   selectedRelayRouteIDs.value = []
 }
 
-const handleEdit = (row:any) => {
+const handleEdit = async (id: number) => {
   for (let i = 0; i < tableData.value.length; i++) {
-    if (tableData.value[i].ID === row.ID) {
+    if (tableData.value[i].ID === id) {
+      const row = tableData.value[i]
       function toConfig(value: string | Config): Config {
         if (typeof value === 'string') {
           return JSON.parse(value) as Config;
@@ -532,6 +538,12 @@ const handleEdit = (row:any) => {
       subMode.value = 'edit'
       Subname.value = tableData.value[i].Name
       oldSubname.value = Subname.value
+      alreadyManaged.value = row.managed_usage === true
+      usagePending.value = row.usage_pending === true
+      usageStatusLoading.value = true
+      manageUsage.value = alreadyManaged.value || usagePending.value
+      creationQuotaAmount.value = undefined
+      creationQuotaUnit.value = defaultQuotaUnit
       if (config.udp)  {
         checkList.value.push('udp')
       }
@@ -544,14 +556,31 @@ const handleEdit = (row:any) => {
       Clash.value = config.clash
       Surge.value = config.surge
       dialogVisible.value = true
-      selectedOutputNodeNames.value = tableData.value[i].Nodes.map((item) => item.Name)
+      selectedOutputNodeIDs.value = (row.Nodes || []).map((item) => item.ID)
       const selectedRoutes = tableData.value[i].RelayRoutes || []
-      const relayLandingNodeNames = selectedRoutes
-        .map((route) => NodesList.value.find((item) => Number(item.ID) === Number(route.landing_node_id))?.Name)
-        .filter((name): name is string => Boolean(name))
-      value1.value = [...new Set([...selectedOutputNodeNames.value, ...relayLandingNodeNames])]
-      previousSourceNodeNames.value = [...value1.value]
+      const relayLandingNodeIDs = selectedRoutes.map((route) => route.landing_node_id)
+      selectedSourceNodeIDs.value = [...new Set([...selectedOutputNodeIDs.value, ...relayLandingNodeIDs])]
+      previousSourceNodeIDs.value = [...selectedSourceNodeIDs.value]
       selectedRelayRouteIDs.value = selectedRoutes.map((item) => item.ID)
+      {
+        editStatusRequest?.abort()
+        const controller = new AbortController()
+        editStatusRequest = controller
+        const requestVersion = ++editRequestVersion
+        const sameEditor = () => dialogVisible.value && subMode.value === 'edit' && editRequestVersion === requestVersion
+        try {
+          const { data } = await request({ url: `/api/v1/subcription/${row.ID}/quota`, method: 'get', signal: controller.signal })
+          if (!sameEditor()) return
+          alreadyManaged.value = (data.clients || []).some((client: { inbound_id?: number; source_uuid?: string }) => Number(client.inbound_id) > 0 && Boolean(client.source_uuid))
+          usagePending.value = data.usage_pending === true || data.quota?.provisioning === true
+          manageUsage.value = alreadyManaged.value || usagePending.value
+        } catch {
+          if (sameEditor()) dialogVisible.value = false
+        } finally {
+          if (sameEditor()) usageStatusLoading.value = false
+        }
+      }
+      return
     }
   }
 }
@@ -693,15 +722,7 @@ const OpenUrl = (url:string) => {
 }
 const clientradio = ref('1')
 
-// 注册拖拽函数
-const toggleSelect = (name: string) => {
-  const index = value1.value.indexOf(name)
-  if (index === -1) {
-    value1.value.push(name)
-  } else {
-    value1.value.splice(index, 1)
-  }
-}
+
 
 </script>
 
@@ -816,9 +837,10 @@ const toggleSelect = (name: string) => {
     width="min(820px, 94vw)"
   >
   <el-input v-model="Subname" :placeholder="t('subscriptions.namePlaceholder')" />
-  <div v-if="!oldSubname">
-    <el-switch v-model="manageUsage" :disabled="!manageUsage && !canManageUsage" :active-text="t('subscriptions.manageUsage')" />
-    <el-form v-if="manageUsage" label-position="top">
+  <div>
+    <el-switch v-model="manageUsage" :disabled="alreadyManaged || usagePending || usageStatusLoading || (!manageUsage && !canManageUsage)" :active-text="t('subscriptions.manageUsage')" />
+    <el-alert v-if="usagePending" :title="t('subscriptions.xPanelProvisioning')" type="info" :closable="false" />
+    <el-form v-if="manageUsage && !alreadyManaged && !usagePending" label-position="top">
       <el-form-item :label="t('subscriptions.managedTotalBytes')">
         <el-input-number v-model="creationQuotaAmount" :min="1" :max="Math.floor(Number.MAX_SAFE_INTEGER / creationQuotaUnit)" :precision="0" />
         <el-select v-model="creationQuotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
@@ -862,7 +884,7 @@ const toggleSelect = (name: string) => {
   <div class="m-4">
     <p>{{ t('subscriptions.chooseNodes') }}</p>
     <el-select
-      v-model="value1"
+      v-model="selectedSourceNodeIDs"
       multiple
       @change="syncSelectedOriginalNodes"
       :placeholder="t('subscriptions.chooseNodePlaceholder')"
@@ -870,16 +892,16 @@ const toggleSelect = (name: string) => {
     >
       <el-option
         v-for="item in NodesList"
-        :key="item.Name"
+        :key="item.ID"
         :label="item.Name"
-        :value="item.Name"
+        :value="item.ID"
       />
     </el-select>
     <p>{{ t('subscriptions.selectedNodes') }}</p>
-    <VueDraggable v-model="selectedOutputNodeNames" :animation="150" ghost-class="ghost">
-      <div v-for="(nodeName, index) in selectedOutputNodeNames" :key="nodeName" class="draggable-item">
-        <span class="draggable-item-name"><span class="row-number">{{ index + 1 }}.</span> {{ nodeName }}</span>
-        <el-tag type="info" closable style="display: contents" @close="removeOriginalNode(nodeName)"></el-tag>
+    <VueDraggable v-model="selectedOutputNodeIDs" :animation="150" ghost-class="ghost">
+      <div v-for="(nodeID, index) in selectedOutputNodeIDs" :key="nodeID" class="draggable-item">
+        <span class="draggable-item-name"><span class="row-number">{{ index + 1 }}.</span> {{ NodesList.find((node) => node.ID === nodeID)?.Name || nodeID }}</span>
+        <el-tag type="info" closable style="display: contents" @close="removeOriginalNode(nodeID)"></el-tag>
       </div>
     </VueDraggable>
 
@@ -908,7 +930,7 @@ const toggleSelect = (name: string) => {
       <div class="dialog-footer">
         <el-button @click="dialogVisible = false">{{ t('common.close') }}</el-button>
         <el-button v-if="subMode === 'add' && hasPendingCreation" :disabled="savingSubscription" @click="cancelPendingCreation">{{ t('subscriptions.cancelPendingCreation') }}</el-button>
-        <el-button type="primary" :loading="savingSubscription" @click="addSubs">{{ t('common.confirm') }}</el-button>
+        <el-button type="primary" :loading="savingSubscription" :disabled="usagePending || usageStatusLoading" @click="addSubs">{{ t('common.confirm') }}</el-button>
       </div>
     </template>
   </el-dialog>
@@ -927,29 +949,30 @@ const toggleSelect = (name: string) => {
       :tree-props="{children: 'Nodes'}"
       >
     <el-table-column type="selection" fixed prop="ID" label="id"  />
-    <el-table-column prop="Name" :label="t('subscriptions.nameNode')"  >
+    <el-table-column prop="Name" :label="t('subscriptions.nameNode')" min-width="180">
     <template #default="{row}">
       <el-tag :type="!row.Nodes ? 'success' : 'primary'" >{{row.Name}}</el-tag>
         </template>
     </el-table-column>
-    <el-table-column prop="Link" :label="t('subscriptions.link')" :show-overflow-tooltip="true" >
-      <template #default="{row}">
-        <div v-if="row.Nodes">
-          <el-link type="primary" size="small" @click="handleClient(row)">{{ t('subscriptions.client') }}</el-link>
-        </div>
-        </template>
-      </el-table-column>
- 
-    <el-table-column prop="CreatedAt" :label="t('subscriptions.createdAt')" sortable>
+    <el-table-column :label="t('subscriptions.link')" min-width="180">
+      <template #default="{ row }">
+        <el-link v-if="row.Nodes" type="primary" size="small" @click="handleClient(row)">{{ t('subscriptions.client') }}</el-link>
+        <el-tooltip v-else :content="row.Link" placement="top" :show-after="350" popper-class="subscription-link-tooltip">
+          <span class="subscription-link-text">{{ row.Link }}</span>
+        </el-tooltip>
+      </template>
+    </el-table-column>
+
+    <el-table-column prop="CreatedAt" :label="t('subscriptions.createdAt')" min-width="165" sortable>
       <template #default="{ row }">{{ formatDateTime(row.CreatedAt) }}</template>
     </el-table-column>
-    <el-table-column :label="t('subscriptions.actions')" fixed="right" min-width="160" align="center">
+    <el-table-column :label="t('subscriptions.actions')" fixed="right" width="210" align="center">
       <template #default="scope">
         <div v-if="scope.row.Nodes">
           <div class="subscription-row-actions">
             <el-button link type="primary" size="small" @click="openQuota(scope.row.ID)">{{ t('subscriptions.quota') }}</el-button>
             <el-button link type="primary" size="small" @click="handleIplogs(scope.row)">{{ t('subscriptions.logs') }}</el-button>
-            <el-button link type="primary" size="small" @click="handleEdit(scope.row)">{{ t('common.edit') }}</el-button>
+            <el-button link type="primary" size="small" @click="handleEdit(scope.row.ID)">{{ t('common.edit') }}</el-button>
             <el-button link type="primary" size="small" @click="handleDel(scope.row)">{{ t('common.delete') }}</el-button>
           </div>
         </div>
@@ -982,6 +1005,14 @@ const toggleSelect = (name: string) => {
 </template>
 
 <style scoped>
+.subscription-link-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .quota-client-identifier {
   color: var(--el-text-color-secondary);
   font-size: 12px;
@@ -1062,5 +1093,12 @@ const toggleSelect = (name: string) => {
 
 .subscription-row-actions :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+</style>
+
+<style>
+.subscription-link-tooltip {
+  max-width: min(560px, 85vw);
+  overflow-wrap: anywhere;
 }
 </style>

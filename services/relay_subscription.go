@@ -64,6 +64,39 @@ func BuildRelaySubscriptionLink(link, relayHost string, relayPort uint16, displa
 	}
 }
 
+func WithSubscriptionLinkName(link, name string) string {
+	scheme, encoded, ok := strings.Cut(strings.TrimSpace(link), "://")
+	if !ok {
+		return link
+	}
+	switch strings.ToLower(scheme) {
+	case "vmess":
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(node.Base64Decode(encoded)), &fields); err != nil || fields == nil {
+			return link
+		}
+		fields["ps"], _ = json.Marshal(name)
+		if payload, err := json.Marshal(fields); err == nil {
+			return scheme + "://" + node.Base64Encode(string(payload))
+		}
+	case "ssr":
+		payload, rawQuery, _ := strings.Cut(node.Base64Decode(encoded), "/?")
+		if _, err := node.DecodeSSRURL(link); err != nil {
+			return link
+		}
+		query, err := url.ParseQuery(rawQuery)
+		if err == nil {
+			query.Set("remarks", node.Base64Encode(name))
+			return scheme + "://" + node.Base64Encode(payload+"/?"+query.Encode())
+		}
+	case "ss", "vless", "trojan", "hy", "hy2", "hysteria", "hysteria2", "tuic":
+		base, _, _ := strings.Cut(link, "#")
+		fragment := url.URL{Fragment: name}
+		return base + "#" + fragment.EscapedFragment()
+	}
+	return link
+}
+
 func relayVMessLink(link, landingHost, relayHost, relayPort, displayName string) (string, error) {
 	payload := node.Base64Decode(strings.TrimPrefix(link, "vmess://"))
 	var fields map[string]json.RawMessage

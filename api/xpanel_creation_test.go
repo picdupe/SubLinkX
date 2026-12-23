@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"sublink/models"
+	"sublink/node"
 
 	"github.com/gin-gonic/gin"
 )
@@ -55,6 +56,7 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 			var remoteMu sync.Mutex
 			clients := map[string]string{source: "source-client"}
 			var addCalls []string
+			var failAddUUID string
 			var pauseEnabled atomic.Bool
 			panel := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				send := func(obj any) {
@@ -115,6 +117,10 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 					}
 					client := settings.Clients[0]
 					addCalls = append(addCalls, client.ID)
+					if client.ID == failAddUUID {
+						http.Error(w, "client creation unavailable", 503)
+						return
+					}
 					clients[client.ID] = client.Email
 					// The write succeeds, but the caller sees a failed response.
 					http.Error(w, "upstream response lost", 502)
@@ -402,6 +408,131 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 			}
 			if len(addCalls) != 4 {
 				t.Fatal("onboarding created a remote client unexpectedly")
+			}
+
+			originalToken := strings.Repeat("f", subscriptionTokenLength)
+			oldSubscription := models.Subcription{Name: "existing ordinary subscription", AccessTokenHash: hashSubscriptionToken(originalToken), Nodes: []models.Node{landing}}
+			if err := oldSubscription.Add(); err != nil {
+				t.Fatal(err)
+			}
+			export := func() *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				ginCtx, _ := gin.CreateTestContext(rec)
+				ginCtx.Request = httptest.NewRequest(http.MethodGet, "/c/?client=v2ray&token="+originalToken, nil)
+				GetClient(ginCtx)
+				return rec
+			}
+			expectUsageState := func(managed, pending bool) {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				ginCtx, _ := gin.CreateTestContext(rec)
+				ginCtx.Request = httptest.NewRequest(http.MethodGet, "/subscriptions", nil)
+				SubGet(ginCtx)
+				expect(rec, http.StatusOK)
+				var result struct {
+					Data []struct {
+						ID      int
+						Managed bool `json:"managed_usage"`
+						Pending bool `json:"usage_pending"`
+					}
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+					t.Fatal(err)
+				}
+				for _, row := range result.Data {
+					if row.ID == oldSubscription.ID {
+						if row.Managed != managed || row.Pending != pending {
+							t.Fatalf("incorrect usage state: %+v, want managed=%v pending=%v", row, managed, pending)
+						}
+						return
+					}
+				}
+				t.Fatal("subscription missing from usage status")
+			}
+			expectUsageState(false, false)
+			originalExport := export()
+			expect(originalExport, http.StatusOK)
+			enableUsage := url.Values{
+				"name": {oldSubscription.Name}, "oldname": {oldSubscription.Name}, "node_ids": {fmt.Sprintf("[%d]", landing.ID)},
+				"config": {"{}"}, "relay_routes": {fmt.Sprint(route.ID)}, "xpanel_usage": {`{"total_bytes":1000}`},
+			}
+			for i := 0; i < 2; i++ {
+				expect(send("/update", "application/x-www-form-urlencoded", enableUsage.Encode()), http.StatusOK)
+			}
+			expectUsageState(true, true)
+			var migrated models.Subcription
+			if err := db.First(&migrated, oldSubscription.ID).Error; err != nil || migrated.AccessTokenHash != oldSubscription.AccessTokenHash {
+				t.Fatalf("existing subscription identity changed: %v", err)
+			}
+			var quota models.SubscriptionQuota
+			if err := db.First(&quota, "subscription_id = ?", oldSubscription.ID).Error; err != nil || quota.TotalBytes != 0 || quota.ActivationConfig == "" {
+				t.Fatalf("existing subscription quota was not installed: %v", err)
+			}
+			var migratedBindings []models.SubscriptionClientBinding
+			if err := db.Where("subscription_id = ?", oldSubscription.ID).Find(&migratedBindings).Error; err != nil || len(migratedBindings) != 2 {
+				t.Fatalf("enabling usage must reserve one direct and one relay UUID: %v", err)
+			}
+			for _, binding := range migratedBindings {
+				if binding.RelayRouteID != 0 {
+					failAddUUID = binding.UUID
+				}
+			}
+			if rec := export(); rec.Code != 200 || rec.Body.String() != originalExport.Body.String() {
+				t.Fatalf("staging replaced the original subscription: %d %s", rec.Code, rec.Body)
+			}
+			if err := reconcileSubscriptionRelayBindings(context.Background(), oldSubscription.ID); err == nil {
+				t.Fatal("expected one staged X-Panel client to fail")
+			}
+			if rec := export(); rec.Code != 200 || rec.Body.String() != originalExport.Body.String() {
+				t.Fatalf("partial provisioning replaced the original subscription: %d %s", rec.Code, rec.Body)
+			}
+			failAddUUID = ""
+			for i := 0; i < 2; i++ {
+				if err := reconcileSubscriptionRelayBindings(context.Background(), oldSubscription.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := export()
+			expect(rec, http.StatusOK)
+			if rec.Body.String() == originalExport.Body.String() {
+				t.Fatal("original link did not switch to the managed configuration")
+			}
+			if err := db.First(&quota, "subscription_id = ?", oldSubscription.ID).Error; err != nil || quota.TotalBytes != 1000 || quota.ActivationConfig != "" {
+				t.Fatalf("quota did not switch together with the subscription: %v", err)
+			}
+			expectUsageState(true, false)
+			if len(addCalls) != 7 {
+				t.Fatalf("repeated activation issued unexpected X-Panel client writes: %d", len(addCalls))
+			}
+			if err := migrated.Find(); err != nil {
+				t.Fatal(err)
+			}
+			finalLinks, _, err := subscriptionLinksWithNames(migrated)
+			if err != nil || len(finalLinks) != 2 {
+				t.Fatalf("activation did not publish all staged clients: %v", err)
+			}
+			for _, binding := range migratedBindings {
+				if clients[binding.UUID] != binding.Email {
+					t.Fatal("backfill did not use the persisted UUID")
+				}
+			}
+			if err := db.Model(&migrated).Update("node_order", landing.Name).Error; err != nil {
+				t.Fatal(err)
+			}
+			renameNode := url.Values{"id": {fmt.Sprint(landing.ID)}, "name": {"renamed node"}, "link": {landing.Link}}
+			expect(send("/node/update", "application/x-www-form-urlencoded", renameNode.Encode()), http.StatusOK)
+			if err := migrated.Find(); err != nil || migrated.NodeOrder != fmt.Sprintf("ids:[%d]", landing.ID) || len(migrated.Nodes) != 1 {
+				t.Fatalf("renaming node broke the subscription node order: %v, order=%s", err, migrated.NodeOrder)
+			}
+			renamedLinks, renamedNames, err := subscriptionLinksWithNames(migrated)
+			if err != nil || len(renamedLinks) != 2 || renamedNames[0] != "renamed node" || renamedNames[1] != "renamed node | relay" {
+				t.Fatalf("subscription did not pick up the renamed node: %v %v", renamedNames, err)
+			}
+			renamedExport := export()
+			expect(renamedExport, http.StatusOK)
+			payload := node.Base64Decode(renamedExport.Body.String())
+			if !strings.Contains(payload, "#renamed%20node") || !strings.Contains(payload, "#renamed%20node%20%7C%20relay") || len(addCalls) != 7 {
+				t.Fatal("renaming the node did not propagate to exported links or caused new clients")
 			}
 		})
 	}

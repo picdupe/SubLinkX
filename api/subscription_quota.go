@@ -490,7 +490,7 @@ func SubscriptionQuotaGet(c *gin.Context) {
 		c.Status(http.StatusInternalServerError)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": gin.H{"quota": quota, "clients": views, "restart_batches": restarts}})
+	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": gin.H{"quota": quota, "clients": views, "restart_batches": restarts, "usage_pending": quota.Provisioning || quota.ActivationConfig != ""}})
 }
 
 func SubscriptionQuotaSet(c *gin.Context) {
@@ -628,12 +628,16 @@ func SubscriptionClientSetLimit(c *gin.Context) {
 }
 
 func subscriptionQuotaInfo(id int) string {
+	return subscriptionQuotaInfoFrom(models.DB, id)
+}
+
+func subscriptionQuotaInfoFrom(db *gorm.DB, id int) string {
 	var quota models.SubscriptionQuota
-	if err := models.DB.First(&quota, "subscription_id = ?", id).Error; err != nil {
+	if err := db.First(&quota, "subscription_id = ?", id).Error; err != nil {
 		return ""
 	}
 	var clients []models.SubscriptionClientBinding
-	if err := models.DB.Where("subscription_id = ?", id).Find(&clients).Error; err != nil {
+	if err := db.Where("subscription_id = ? AND provision_pending = ?", id, false).Find(&clients).Error; err != nil {
 		return ""
 	}
 	type traffic struct{ up, down, total, expiry int64 }
@@ -693,9 +697,9 @@ type subscriptionBindingKey struct {
 	routeID uint
 }
 
-func filterSubscriptionBindings(id int, links, names []string, routeIDs []uint) ([]string, []string, error) {
+func filterSubscriptionBindings(db *gorm.DB, id int, links, names []string, routeIDs []uint) ([]string, []string, error) {
 	var quota models.SubscriptionQuota
-	err := models.DB.First(&quota, "subscription_id = ?", id).Error
+	err := db.First(&quota, "subscription_id = ?", id).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil, err
 	}
@@ -703,7 +707,7 @@ func filterSubscriptionBindings(id int, links, names []string, routeIDs []uint) 
 		return nil, nil, errors.New("X-Panel clients are still being provisioned")
 	}
 	var managedClients []models.SubscriptionClientBinding
-	if err := models.DB.Select("uuid", "source_uuid", "relay_route_id").Where("subscription_id = ? AND source_uuid <> '' AND provision_pending = false", id).Find(&managedClients).Error; err != nil {
+	if err := db.Select("uuid", "source_uuid", "relay_route_id").Where("subscription_id = ? AND source_uuid <> '' AND provision_pending = false", id).Find(&managedClients).Error; err != nil {
 		return nil, nil, err
 	}
 	replacements := make(map[subscriptionBindingKey]string, len(managedClients))
@@ -727,7 +731,7 @@ func filterSubscriptionBindings(id int, links, names []string, routeIDs []uint) 
 	}
 	var bindings []models.SubscriptionClientBinding
 	if len(ids) > 0 {
-		if err := models.DB.Select("uuid", "subscription_id").Where("uuid IN ?", ids).Find(&bindings).Error; err != nil {
+		if err := db.Select("uuid", "subscription_id").Where("uuid IN ?", ids).Find(&bindings).Error; err != nil {
 			return nil, nil, err
 		}
 	}

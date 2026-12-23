@@ -46,6 +46,7 @@ service.interceptors.response.use(
     return Promise.reject(new Error(message));
   },
   async (error: any) => {
+    if (axios.isCancel(error)) return Promise.reject(error);
     const response = error?.response;
     if (!response) {
       const message = t("errors.network");

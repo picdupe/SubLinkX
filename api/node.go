@@ -192,6 +192,11 @@ func NodeUpdadte(c *gin.Context) {
 			updates["panel_url"] = updatedPanel.PanelURL
 			updates["panel_token"] = updatedPanel.PanelToken
 		}
+		if current.Name != NewName {
+			if err := models.MigrateSubscriptionNodeOrder(tx, current.ID); err != nil {
+				return err
+			}
+		}
 		if err := tx.Model(&current).Updates(updates).Error; err != nil {
 			return err
 		}

@@ -11,7 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"log"
+
 	"net/http"
 	"strconv"
 	"strings"
@@ -52,14 +52,89 @@ func SubGet(c *gin.Context) {
 		})
 		return
 	}
+	var managedIDs []int
+	if err := models.DB.Model(&models.SubscriptionClientBinding{}).
+		Where("inbound_id > 0 AND source_uuid <> ''").
+		Distinct().Pluck("subscription_id", &managedIDs).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to load subscription usage settings"})
+		return
+	}
+	managed := make(map[int]bool, len(managedIDs))
+	for _, id := range managedIDs {
+		managed[id] = true
+	}
+	var pendingIDs []int
+	if err := models.DB.Model(&models.SubscriptionQuota{}).
+		Where("provisioning = ? OR COALESCE(activation_config, '') <> ''", true).
+		Pluck("subscription_id", &pendingIDs).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to load subscription activation status"})
+		return
+	}
+	pending := make(map[int]bool, len(pendingIDs))
+	for _, id := range pendingIDs {
+		pending[id] = true
+	}
+	type subscriptionView struct {
+		models.Subcription
+		ManagedUsage bool `json:"managed_usage"`
+		UsagePending bool `json:"usage_pending"`
+	}
+	result := make([]subscriptionView, 0, len(Subs))
+	for _, sub := range Subs {
+		result = append(result, subscriptionView{Subcription: sub, ManagedUsage: managed[sub.ID], UsagePending: pending[sub.ID]})
+	}
 	c.JSON(200, gin.H{
 		"code": "00000",
-		"data": Subs,
+		"data": result,
 		"msg":  "node get",
 	})
 }
 
 // 添加订阅
+func selectedSubscriptionNodes(c *gin.Context) ([]models.Node, error) {
+	var nodes []models.Node
+	if raw, ok := c.GetPostForm("node_ids"); ok {
+		var ids []int
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil || ids == nil {
+			return nil, errors.New("node_ids must be an array of node IDs")
+		}
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		var found []models.Node
+		if err := models.DB.Where("id IN ?", ids).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		byID := make(map[int]models.Node, len(found))
+		for _, node := range found {
+			byID[node.ID] = node
+		}
+		seen := make(map[int]bool, len(ids))
+		for _, id := range ids {
+			node, exists := byID[id]
+			if !exists {
+				return nil, errors.New("A selected node could not be found")
+			}
+			if !seen[id] {
+				nodes = append(nodes, node)
+				seen[id] = true
+			}
+		}
+		return nodes, nil
+	}
+	for _, name := range strings.Split(c.PostForm("nodes"), ",") {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		var node models.Node
+		if err := models.DB.Where("name = ?", name).First(&node).Error; err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, nil
+}
+
 func SubAdd(c *gin.Context) {
 	usageSettings := c.PostForm("xpanel_usage")
 	key := strings.ToLower(strings.TrimSpace(c.PostForm("creation_key")))
@@ -75,10 +150,15 @@ func SubAdd(c *gin.Context) {
 			return
 		}
 		// Keep the legacy upstream field in the digest for in-flight creation retries.
-		payload, _ := json.Marshal([]string{
+		fields := []string{
 			key, c.PostForm("name"), c.PostForm("config"), c.PostForm("nodes"),
 			c.PostForm("relay_routes"), strings.TrimSpace(c.PostForm("upstream_subscription_url")), usageSettings,
-		})
+		}
+		if ids, ok := c.GetPostForm("node_ids"); ok {
+			fields[3] = ""
+			fields = append(fields, ids)
+		}
+		payload, _ := json.Marshal(fields)
 		mac := hmac.New(sha256.New, secret)
 		_, _ = mac.Write([]byte("sublinkx:subscription-create:v1\x00"))
 		_, _ = mac.Write(payload)
@@ -101,52 +181,30 @@ func SubAdd(c *gin.Context) {
 	}
 	name := c.PostForm("name")
 	configs := c.PostForm("config") // 这里的 configString 是前端传来的 JSON 字符串
-	nodes := c.PostForm("nodes")
 	relayRoutes, routeErr := selectedRelayRoutes(c.PostForm("relay_routes"))
 	if routeErr != nil {
 		c.JSON(400, gin.H{"msg": routeErr.Error()})
 		return
 	}
 
-	if name == "" || (nodes == "" && len(relayRoutes) == 0) {
-		c.JSON(400, gin.H{
-			"msg": "订阅名称或节点不能为空",
-		})
-		return
-	}
-
-	// 1. 根据 nodesString 字符串，构建 models.Node 数组
 	if usageSettings != "" {
 		managedNodeCredentialsMu.RLock()
 		defer managedNodeCredentialsMu.RUnlock()
 	}
-	var NodesData []models.Node
-
-	for _, nodeName := range strings.Split(nodes, ",") {
-		if strings.TrimSpace(nodeName) == "" {
-			continue
-		}
-		FirstNode := models.Node{
-			Name: nodeName,
-		}
-
-		// 查出node的数据
-		result := models.DB.Model(models.Node{}).Where("name = ?", FirstNode.Name).First(&FirstNode)
-		if result.Error != nil {
-			log.Println(result.Error)
-			c.JSON(400, gin.H{
-				"msg": result.Error,
-			})
-			return
-		}
-		// 插入nodes
-		NodesData = append(NodesData, FirstNode)
+	nodes, err := selectedSubscriptionNodes(c)
+	if err != nil {
+		c.JSON(400, gin.H{"msg": err.Error()})
+		return
 	}
+	if name == "" || (len(nodes) == 0 && len(relayRoutes) == 0) {
+		c.JSON(400, gin.H{"msg": "订阅名称或节点不能为空"})
+		return
+	}
+
 	sub := models.Subcription{
 		Name:        name,
-		Config:      configs,   // 这里直接赋值字符串
-		NodeOrder:   nodes,     // 这里直接赋值字符串
-		Nodes:       NodesData, // 这里直接赋值 nodes 数组
+		Config:      configs,
+		Nodes:       nodes,
 		RelayRoutes: relayRoutes,
 	}
 	initialToken, err := utils.RandString(subscriptionTokenLength)
@@ -386,51 +444,29 @@ func SubUpdate(c *gin.Context) {
 	NewName := c.PostForm("name")
 	OldName := c.PostForm("oldname")
 	configs := c.PostForm("config") // 这里的 configString 是前端传来的 JSON 字符串
-	nodes := c.PostForm("nodes")
 	relayRoutes, routeErr := selectedRelayRoutes(c.PostForm("relay_routes"))
 	if routeErr != nil {
 		c.JSON(400, gin.H{"msg": routeErr.Error()})
 		return
 	}
 
-	if NewName == "" || (nodes == "" && len(relayRoutes) == 0) {
-		c.JSON(400, gin.H{
-			"msg": "订阅名称或节点不能为空",
-		})
+	nodes, err := selectedSubscriptionNodes(c)
+	if err != nil {
+		c.JSON(400, gin.H{"msg": err.Error()})
+		return
+	}
+	if NewName == "" || (len(nodes) == 0 && len(relayRoutes) == 0) {
+		c.JSON(400, gin.H{"msg": "订阅名称或节点不能为空"})
 		return
 	}
 
-	// 1. 根据 nodesString 字符串，构建 models.Node 数组
-	var NodesData []models.Node
-
-	for _, nodeName := range strings.Split(nodes, ",") {
-		if strings.TrimSpace(nodeName) == "" {
-			continue
-		}
-		FirstNode := models.Node{
-			Name: nodeName,
-		}
-
-		// 查出node的数据
-		result := models.DB.Model(models.Node{}).Where("name = ?", FirstNode.Name).First(&FirstNode)
-		if result.Error != nil {
-			log.Println(result.Error)
-			c.JSON(400, gin.H{
-				"msg": result.Error,
-			})
-			return
-		}
-		// 插入nodes
-		NodesData = append(NodesData, FirstNode)
-	}
 	OldSub := models.Subcription{
 		Name: OldName,
 	}
 	NewSub := models.Subcription{
 		Name:        NewName,
-		Config:      configs,   // 这里直接赋值字符串
-		NodeOrder:   nodes,     // 这里直接赋值字符串
-		Nodes:       NodesData, // 这里直接赋值 nodes 数组
+		Config:      configs,
+		Nodes:       nodes,
 		RelayRoutes: relayRoutes,
 	}
 
@@ -447,20 +483,63 @@ func SubUpdate(c *gin.Context) {
 			return
 		}
 	}
+	var activeQuota models.SubscriptionQuota
+	err = models.DB.First(&activeQuota, "subscription_id = ?", OldSub.ID).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to load subscription quota"})
+		return
+	}
+	if activeQuota.ActivationConfig != "" {
+		var staged quotaActivation
+		if err := json.Unmarshal([]byte(activeQuota.ActivationConfig), &staged); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to load pending X-Panel activation"})
+			return
+		}
+		var requested struct {
+			TotalBytes int64 `json:"total_bytes"`
+		}
+		raw := c.PostForm("xpanel_usage")
+		if raw != "" && (json.Unmarshal([]byte(raw), &requested) != nil || requested.TotalBytes != staged.TotalBytes) {
+			c.JSON(http.StatusConflict, gin.H{"msg": models.ErrSubscriptionActivationPending.Error()})
+			return
+		}
+		retry, err := encodeQuotaActivation(NewSub, staged.TotalBytes)
+		if err != nil || retry != activeQuota.ActivationConfig {
+			c.JSON(http.StatusConflict, gin.H{"msg": models.ErrSubscriptionActivationPending.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"code": "00000", "msg": "X-Panel usage activation is already pending"})
+		return
+	}
 	existing, managed, err := loadManagedBindings(OldSub.ID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to load subscription clients"})
 		return
 	}
 	var missing []models.SubscriptionClientBinding
+	var enableQuota *models.SubscriptionQuota
 	if managed {
 		missing, err = prepareMissingXPanelBindings(c.Request.Context(), NewSub, existing)
+	} else if usageSettings := strings.TrimSpace(c.PostForm("xpanel_usage")); usageSettings != "" {
+		enableQuota, missing, err = prepareXPanelProvision(c.Request.Context(), NewSub, usageSettings)
+	}
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"msg": err.Error()})
+		return
+	}
+	var activationConfig string
+	if enableQuota != nil {
+		activationConfig, err = encodeQuotaActivation(NewSub, enableQuota.TotalBytes)
 		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"msg": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to stage subscription usage settings"})
 			return
 		}
 	}
-	err = OldSub.Update(&NewSub, missing)
+	err = OldSub.Update(&NewSub, missing, activationConfig)
+	if errors.Is(err, models.ErrSubscriptionActivationPending) {
+		c.JSON(http.StatusConflict, gin.H{"msg": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(400, gin.H{
 			"msg": "更新订阅失败: " + err.Error(),
@@ -518,7 +597,15 @@ func selectedRelayRoutes(raw string) ([]models.RelayRoute, error) {
 			return nil, errors.New("所选线路的中转服务器未启用")
 		}
 	}
-	return routes, nil
+	byID := make(map[uint]models.RelayRoute, len(routes))
+	for _, route := range routes {
+		byID[route.ID] = route
+	}
+	ordered := make([]models.RelayRoute, 0, len(ids))
+	for _, id := range ids {
+		ordered = append(ordered, byID[id])
+	}
+	return ordered, nil
 }
 
 // 删除订阅 (无需修改)

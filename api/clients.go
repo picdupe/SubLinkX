@@ -16,6 +16,7 @@ import (
 	"sublink/utils"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const subscriptionTokenLength = 32
@@ -32,21 +33,41 @@ func GetClient(c *gin.Context) {
 		return
 	}
 	tokenHash := hashSubscriptionToken(token)
-	var matched *models.Subcription
-	var matchedCount int32
-	var subscriptions []models.Subcription
-	if err := models.DB.Preload("Nodes").Preload("RelayRoutes").Where("access_token_hash = ?", tokenHash).Find(&subscriptions).Error; err != nil {
-		c.String(http.StatusInternalServerError, "读取订阅失败")
+	var sub *models.Subcription
+	var links, names []string
+	var info string
+	err := models.DB.Transaction(func(tx *gorm.DB) error {
+		var subscriptions []models.Subcription
+		if err := tx.Preload("Nodes").Preload("RelayRoutes").Where("access_token_hash = ?", tokenHash).Find(&subscriptions).Error; err != nil {
+			return err
+		}
+		for i := range subscriptions {
+			if subtle.ConstantTimeCompare([]byte(subscriptions[i].AccessTokenHash), []byte(tokenHash)) == 1 {
+				if sub != nil {
+					sub = nil
+					return nil
+				}
+				sub = &subscriptions[i]
+			}
+		}
+		if sub == nil {
+			return nil
+		}
+		sub.OrderNodes()
+		sub.OrderRelayRoutes()
+		var err error
+		links, names, err = subscriptionLinksSnapshot(tx, *sub)
+		if err != nil {
+			return err
+		}
+		info = subscriptionQuotaInfoFrom(tx, sub.ID)
+		return nil
+	})
+	if err != nil {
+		c.String(http.StatusBadGateway, "读取订阅失败")
 		return
 	}
-	for i := range subscriptions {
-		if subtle.ConstantTimeCompare([]byte(subscriptions[i].AccessTokenHash), []byte(tokenHash)) == 1 {
-			matched = &subscriptions[i]
-			matchedCount++
-		}
-	}
-	if matched != nil && matchedCount == 1 {
-		sub := *matched
+	if sub != nil {
 		client := c.Query("client")
 		if client == "" {
 			ua := strings.ToLower(c.GetHeader("User-Agent"))
@@ -59,16 +80,16 @@ func GetClient(c *gin.Context) {
 				client = "v2ray"
 			}
 		}
-		if info := subscriptionQuotaInfo(sub.ID); info != "" {
+		if info != "" {
 			c.Header("Subscription-Userinfo", info)
 		}
 		switch client {
 		case "clash":
-			writeClash(c, sub)
+			writeClash(c, *sub, links, names)
 		case "surge":
-			writeSurge(c, sub)
+			writeSurge(c, *sub, links, names)
 		case "v2ray":
-			writeV2ray(c, sub)
+			writeV2ray(c, *sub, links, names)
 		default:
 			c.String(http.StatusBadRequest, "不支持的客户端类型")
 		}
@@ -85,20 +106,19 @@ func fetchSubscription(rawURL string) (string, error) {
 	return string(body), nil
 }
 
-func subscriptionLinks(sub models.Subcription) ([]string, error) {
-	links, _, err := subscriptionLinksWithNames(sub)
-	return links, err
+func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, error) {
+	return subscriptionLinksSnapshot(models.DB, sub)
 }
 
-func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, error) {
-	links, names, routeIDs, err := buildSubscriptionLinks(sub)
+func subscriptionLinksSnapshot(db *gorm.DB, sub models.Subcription) ([]string, []string, error) {
+	links, names, routeIDs, err := buildSubscriptionLinks(db, sub)
 	if err != nil {
 		return nil, nil, err
 	}
-	return filterSubscriptionBindings(sub.ID, links, names, routeIDs)
+	return filterSubscriptionBindings(db, sub.ID, links, names, routeIDs)
 }
 
-func buildSubscriptionLinks(sub models.Subcription) ([]string, []string, []uint, error) {
+func buildSubscriptionLinks(db *gorm.DB, sub models.Subcription) ([]string, []string, []uint, error) {
 	originalLinks, originalNames, err := subscriptionNodeLinksWithNames(sub.Nodes)
 	if err != nil {
 		return nil, nil, nil, err
@@ -118,7 +138,7 @@ func buildSubscriptionLinks(sub models.Subcription) ([]string, []string, []uint,
 		return originalLinks, originalNames, routeIDs, nil
 	}
 	var servers []models.RelayServer
-	if err := models.DB.Where("id IN ? AND enabled = ?", serverIDs, true).Find(&servers).Error; err != nil {
+	if err := db.Where("id IN ? AND enabled = ?", serverIDs, true).Find(&servers).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	serverByID := make(map[uint]models.RelayServer, len(servers))
@@ -126,7 +146,7 @@ func buildSubscriptionLinks(sub models.Subcription) ([]string, []string, []uint,
 		serverByID[server.ID] = server
 	}
 	var landingNodes []models.Node
-	if err := models.DB.Where("id IN ?", nodeIDs).Find(&landingNodes).Error; err != nil {
+	if err := db.Where("id IN ?", nodeIDs).Find(&landingNodes).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	nodeByID := make(map[int]models.Node, len(landingNodes))
@@ -191,22 +211,21 @@ func subscriptionNodeLinksWithNames(nodes []models.Node) ([]string, []string, er
 	return urls, names, nil
 }
 
-func writeV2ray(c *gin.Context, sub models.Subcription) {
-	lines, err := subscriptionLinks(sub)
-	if err != nil {
-		c.String(http.StatusBadGateway, "获取订阅节点失败: %s", err.Error())
-		return
+func applySubscriptionLinkNames(links, names []string) {
+	for i, name := range names {
+		if name != "" {
+			links[i] = services.WithSubscriptionLinkName(links[i], name)
+		}
 	}
+}
+
+func writeV2ray(c *gin.Context, sub models.Subcription, lines, names []string) {
+	applySubscriptionLinkNames(lines, names)
 	setSubscriptionHeaders(c, sub.Name, "text/plain; charset=utf-8")
 	c.String(http.StatusOK, node.Base64Encode(strings.Join(lines, "\n")+"\n"))
 }
 
-func writeClash(c *gin.Context, sub models.Subcription) {
-	urls, names, err := subscriptionLinksWithNames(sub)
-	if err != nil {
-		c.String(http.StatusBadGateway, "获取上游订阅失败")
-		return
-	}
+func writeClash(c *gin.Context, sub models.Subcription, urls, names []string) {
 	var configs node.SqlConfig
 	if err := json.Unmarshal([]byte(sub.Config), &configs); err != nil {
 		c.String(http.StatusInternalServerError, "配置读取错误")
@@ -221,12 +240,8 @@ func writeClash(c *gin.Context, sub models.Subcription) {
 	c.String(http.StatusOK, string(output))
 }
 
-func writeSurge(c *gin.Context, sub models.Subcription) {
-	urls, err := subscriptionLinks(sub)
-	if err != nil {
-		c.String(http.StatusBadGateway, "获取上游订阅失败")
-		return
-	}
+func writeSurge(c *gin.Context, sub models.Subcription, urls, names []string) {
+	applySubscriptionLinkNames(urls, names)
 	var configs node.SqlConfig
 	if err := json.Unmarshal([]byte(sub.Config), &configs); err != nil {
 		c.String(http.StatusInternalServerError, "配置读取错误")

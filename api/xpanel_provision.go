@@ -231,6 +231,14 @@ func reconcileSubscriptionRelayBindings(ctx context.Context, id int) error {
 	if err != nil || !managed {
 		return err
 	}
+	var quota models.SubscriptionQuota
+	err = models.DB.First(&quota, "subscription_id = ?", id).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if quota.ActivationConfig != "" {
+		return advanceQuotaActivation(ctx, quota, existing)
+	}
 	var sub models.Subcription
 	err = models.DB.Preload("Nodes").Preload("RelayRoutes", "enabled = ? AND publish_enabled = ?", true, true).First(&sub, id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
