@@ -1,0 +1,408 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"sublink/models"
+
+	"github.com/gin-gonic/gin"
+)
+
+func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		pausePath                  string
+		cancelStatus, createStatus int
+		wantClients                int64
+	}{
+		{"cancel before commit", "/list", 200, 409, 0},
+		{"cancel during remote creation", "/addClient", 409, 200, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, dir := quotaTestDB(t)
+			useQuotaTestConfig(t, dir)
+			const source = "eb4f5c7e-4a5c-4070-8260-6e38ec52d830"
+			landing := models.Node{ID: 2, Name: "test-node", Link: "vless://" + source + "@node.example:443"}
+			if err := db.Create(&landing).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			if err := db.AutoMigrate(&models.RelayServer{}, &models.SubLogs{}); err != nil {
+				t.Fatal(err)
+			}
+			server := models.RelayServer{Name: "relay", PublicHost: "relay.example", Enabled: true}
+			if err := db.Create(&server).Error; err != nil {
+				t.Fatal(err)
+			}
+			route := models.RelayRoute{Name: "relay", RelayServerID: server.ID, LandingNodeID: landing.ID, ListenPort: 8443, Enabled: true, PublishEnabled: true, TrafficMultiplier: 2}
+			if err := db.Create(&route).Error; err != nil {
+				t.Fatal(err)
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce, pauseOnce sync.Once
+			resume := func() { releaseOnce.Do(func() { close(release) }) }
+			var remoteMu sync.Mutex
+			clients := map[string]string{source: "source-client"}
+			var addCalls []string
+			var pauseEnabled atomic.Bool
+			panel := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				send := func(obj any) {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "obj": obj})
+				}
+				requestPath := strings.TrimPrefix(r.URL.Path, tc.pausePath)
+				if requestPath == "/login" {
+					var data map[string]string
+					if json.NewDecoder(r.Body).Decode(&data) != nil || data["username"] != "mock-admin" ||
+						(data["password"] != "mock-password" && data["password"] != "rotated-password") || len(data["twoFactorCode"]) != 6 {
+						http.Error(w, "invalid login", 400)
+						return
+					}
+					http.SetCookie(w, &http.Cookie{Name: "session", Value: "mock", Path: "/"})
+					send(nil)
+					return
+				}
+				if _, err := r.Cookie("session"); err != nil {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				path := strings.TrimPrefix(requestPath, xPanelInbounds)
+				if path == tc.pausePath && pauseEnabled.Load() {
+					pauseOnce.Do(func() {
+						close(entered)
+						select {
+						case <-release:
+						case <-r.Context().Done():
+						}
+					})
+				}
+				remoteMu.Lock()
+				defer remoteMu.Unlock()
+				switch path {
+				case "/list", "/get/1":
+					var entries []map[string]string
+					for id, email := range clients {
+						entries = append(entries, map[string]string{"id": id, "email": email})
+					}
+					settings, _ := json.Marshal(map[string]any{"clients": entries})
+					inbound := xPanelInbound{ID: 1, Protocol: "vless", Settings: string(settings)}
+					if path == "/list" {
+						send([]xPanelInbound{inbound})
+					} else {
+						send(inbound)
+					}
+				case "/addClient":
+					var body struct {
+						ID       int
+						Settings string
+					}
+					var settings struct{ Clients []struct{ ID, Email string } }
+					if json.NewDecoder(r.Body).Decode(&body) != nil || body.ID != 1 ||
+						json.Unmarshal([]byte(body.Settings), &settings) != nil || len(settings.Clients) != 1 {
+						http.Error(w, "invalid addClient request", 400)
+						return
+					}
+					client := settings.Clients[0]
+					addCalls = append(addCalls, client.ID)
+					clients[client.ID] = client.Email
+					// The write succeeds, but the caller sees a failed response.
+					http.Error(w, "upstream response lost", 502)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer panel.Close()
+			defer resume()
+			destination, err := url.Parse(panel.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			previousRequest := doXPanelRequest
+			doXPanelRequest = func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host != "panel.example" {
+					return nil, fmt.Errorf("unexpected test panel: %s", req.URL.Host)
+				}
+				req = req.Clone(req.Context())
+				req.URL.Host = destination.Host
+				return panel.Client().Do(req)
+			}
+			t.Cleanup(func() { doXPanelRequest = previousRequest })
+
+			router := gin.New()
+			router.POST("/create", SubAdd)
+			router.POST("/update", SubUpdate)
+			router.POST("/node", NodeAdd)
+			router.POST("/node/update", NodeUpdadte)
+			router.POST("/cancel", SubCreationCancel)
+			key := strings.Repeat("c", 32)
+			form := url.Values{
+				"relay_routes": {fmt.Sprint(route.ID)}, "creation_key": {key}, "name": {"managed"}, "nodes": {"test-node"}, "config": {"{}"},
+				"xpanel_usage": {`{"total_bytes":100}`},
+			}
+			send := func(path, contentType, body string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				req.Header.Set("Content-Type", contentType)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				return rec
+			}
+			create := func() *httptest.ResponseRecorder {
+				return send("/create", "application/x-www-form-urlencoded", form.Encode())
+			}
+			expect := func(rec *httptest.ResponseRecorder, status int) {
+				t.Helper()
+				if rec.Code != status {
+					t.Fatalf("HTTP %d, want %d: %s", rec.Code, status, rec.Body)
+				}
+			}
+			nodeForm := url.Values{
+				"name": {landing.Name}, "link": {landing.Link},
+				"xpanel": {fmt.Sprintf(`{"panel_url":%q,"username":"mock-admin","password":"mock-password","totp_seed":"JBSWY3DPEHPK3PXP"}`, "https://panel.example"+tc.pausePath)},
+			}
+			expect(send("/node", "application/x-www-form-urlencoded", nodeForm.Encode()), 200)
+			if err := db.First(&landing, landing.ID).Error; err != nil || !landing.Managed || landing.PanelToken == "" {
+				t.Fatalf("node was not enrolled for management: %v", err)
+			}
+			pauseEnabled.Store(true)
+			waitForPanel := func() {
+				t.Helper()
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("creation did not reach mock panel gate")
+				}
+			}
+			startRefresh := func(id int) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					unlock := lockSubscriptionQuota(id)
+					defer unlock()
+					done <- refreshSubscriptionQuota(context.Background(), id)
+				}()
+				return done
+			}
+			var creation <-chan *httptest.ResponseRecorder
+			var provision <-chan error
+			var sub models.Subcription
+			if tc.wantClients == 0 {
+				done := make(chan *httptest.ResponseRecorder, 1)
+				go func() { done <- create() }()
+				creation = done
+			} else {
+				expect(create(), 200)
+				if err := db.First(&sub).Error; err != nil {
+					t.Fatal(err)
+				}
+				provision = startRefresh(sub.ID)
+			}
+			waitForPanel()
+			expect(send("/cancel", "application/json", fmt.Sprintf(`{"key":%q}`, key)), tc.cancelStatus)
+			expect(create(), tc.createStatus)
+			resume()
+			if creation != nil {
+				expect(<-creation, tc.createStatus)
+			}
+			if provision != nil {
+				if err := <-provision; err != nil {
+					t.Fatal(err)
+				}
+			}
+			expect(create(), tc.createStatus)
+			var wantSubscriptions int64
+			if tc.wantClients > 0 {
+				wantSubscriptions = 1
+			}
+			assertQuotaRows(t, db, wantSubscriptions, tc.wantClients)
+			if int64(len(addCalls)) != tc.wantClients || int64(len(clients)) != tc.wantClients+1 {
+				t.Fatalf("remote addClient calls=%d, new UUIDs=%d, want %d", len(addCalls), len(clients)-1, tc.wantClients)
+			}
+			if tc.wantClients == 0 {
+				return
+			}
+			var bindings []models.SubscriptionClientBinding
+			if err := db.Order("relay_route_id").Find(&bindings).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(bindings) != 2 || bindings[0].RelayRouteID != 0 || bindings[0].TrafficMultiplier != 1 ||
+				bindings[1].RelayRouteID != route.ID || bindings[1].TrafficMultiplier != 2 {
+				t.Fatal("unexpected direct and relay bindings")
+			}
+			if bindings[0].Email != "sublinkx-test-node-direct-"+bindings[0].UUID ||
+				bindings[1].Email != "sublinkx-test-node-relay-relay-"+bindings[1].UUID {
+				t.Fatal("remote client identifiers do not distinguish direct and relay")
+			}
+			duplicate := models.Node{ID: 1, Name: "other-node", Link: landing.Link, Managed: true, PanelURL: landing.PanelURL + "/", PanelToken: landing.PanelToken}
+			if err := db.Create(&duplicate).Error; err != nil {
+				t.Fatal(err)
+			}
+			views, err := describeQuotaClients(sub.ID, bindings)
+			if err != nil || len(views) != 2 || views[0].NodeName != landing.Name ||
+				views[1].NodeName != landing.Name || views[1].RouteName != route.Name {
+				t.Fatalf("missing quota client display names: %v", err)
+			}
+			for _, binding := range bindings {
+				if clients[binding.UUID] != binding.Email {
+					t.Fatal("remote UUID differs from the committed binding")
+				}
+			}
+			sub.Nodes = []models.Node{landing}
+			sub.RelayRoutes = []models.RelayRoute{route}
+			links, _, err := subscriptionLinksWithNames(sub)
+			if err != nil || len(links) != 2 || subscriptionNodeUUID(links[0]) != bindings[0].UUID ||
+				subscriptionNodeUUID(links[1]) != bindings[1].UUID {
+				t.Fatalf("export did not use separate direct and relay UUIDs: %v", err)
+			}
+			if err := db.Model(&models.SubscriptionClientBinding{}).Where("subscription_id = ?", sub.ID).Update("download", 10).Error; err != nil {
+				t.Fatal(err)
+			}
+			if got := subscriptionQuotaInfo(sub.ID); got != "upload=0; download=30; total=100; expire=0" {
+				t.Fatalf("wrong weighted subscription usage: %q", got)
+			}
+
+			addRoute := func(name string, port uint16) models.RelayRoute {
+				added := models.RelayRoute{Name: name, RelayServerID: route.RelayServerID, LandingNodeID: landing.ID,
+					ListenPort: port, Enabled: true, PublishEnabled: true, TrafficMultiplier: 2}
+				if err := db.Create(&added).Error; err != nil {
+					t.Fatal(err)
+				}
+				return added
+			}
+			edited := addRoute("edited", 8444)
+			updateForm := url.Values{
+				"name": {sub.Name}, "oldname": {sub.Name}, "nodes": {landing.Name}, "config": {"{}"},
+				"relay_routes": {fmt.Sprintf("%d,%d", route.ID, edited.ID)},
+			}
+			for i := 0; i < 2; i++ {
+				expect(send("/update", "application/x-www-form-urlencoded", updateForm.Encode()), 200)
+			}
+			var pending models.SubscriptionClientBinding
+			if err := db.First(&pending, "subscription_id = ? AND relay_route_id = ?", sub.ID, edited.ID).Error; err != nil || !pending.ProvisionPending {
+				t.Fatalf("edited route did not persist a pending UUID: %v", err)
+			}
+			assertQuotaRows(t, db, 1, 3)
+			legacy := addRoute("legacy", 8445)
+			if err := db.Model(&sub).Association("RelayRoutes").Append(&legacy); err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 2; i++ {
+				if err := reconcileSubscriptionRelayBindings(context.Background(), sub.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertQuotaRows(t, db, 1, 4)
+			if len(addCalls) != 4 || len(clients) != 5 || clients[pending.UUID] != pending.Email {
+				t.Fatalf("edited/backfilled lines did not reuse their UUIDs: calls=%d clients=%d", len(addCalls), len(clients))
+			}
+			if err := sub.Find(); err != nil {
+				t.Fatal(err)
+			}
+			links, _, err = subscriptionLinksWithNames(sub)
+			if err != nil || len(links) != 4 {
+				t.Fatalf("edited subscription export: links=%d, error=%v", len(links), err)
+			}
+			if err := db.AutoMigrate(&models.GroupNode{}); err != nil {
+				t.Fatal(err)
+			}
+			duplicateForm := url.Values{
+				"name": {landing.Name}, "link": {landing.Link},
+				"xpanel": {fmt.Sprintf(`{"panel_url":%q,"username":"mock-admin","password":"rotated-password","totp_seed":"JBSWY3DPEHPK3PXP"}`, landing.PanelURL)},
+			}
+			expect(send("/node", "application/x-www-form-urlencoded", duplicateForm.Encode()), http.StatusConflict)
+			var original models.Node
+			if err := db.First(&original, landing.ID).Error; err != nil || original.PanelToken != landing.PanelToken || original.PanelURL != landing.PanelURL {
+				t.Fatalf("duplicate add overwrote management configuration: %v", err)
+			}
+			unrelated := models.Node{Name: "other panel", Link: landing.Link, Managed: true, PanelURL: "https://different-panel.example", PanelToken: landing.PanelToken}
+			if err := db.Create(&unrelated).Error; err != nil {
+				t.Fatal(err)
+			}
+			otherInbound := models.SubscriptionClientBinding{UUID: "e867ba07-cbcd-4c1a-8cb1-890c3a50bb76", SubscriptionID: sub.ID,
+				PanelURL: landing.PanelURL, SourceUUID: source, InboundID: 2, Token: landing.PanelToken, Upload: 1}
+			if err := db.Create(&otherInbound).Error; err != nil {
+				t.Fatal(err)
+			}
+			var before []models.SubscriptionClientBinding
+			if err := db.Order("uuid").Find(&before).Error; err != nil {
+				t.Fatal(err)
+			}
+			rotate := func(password string) *httptest.ResponseRecorder {
+				form := url.Values{
+					"id": {fmt.Sprint(landing.ID)}, "name": {landing.Name}, "link": {landing.Link},
+					"xpanel": {fmt.Sprintf(`{"username":"mock-admin","password":%q,"totp_seed":"JBSWY3DPEHPK3PXP"}`, password)},
+				}
+				return send("/node/update", "application/x-www-form-urlencoded", form.Encode())
+			}
+			expect(rotate("rejected-password"), 400)
+			var unchanged models.Node
+			if err := db.First(&unchanged, landing.ID).Error; err != nil || unchanged.PanelToken != landing.PanelToken {
+				t.Fatalf("failed verification changed the node credentials: %v", err)
+			}
+			expect(rotate("rotated-password"), 200)
+			var updated models.Node
+			if err := db.First(&updated, landing.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			plaintext, err := decryptSubscriptionToken(updated.PanelToken)
+			if err != nil || !strings.Contains(plaintext, "rotated-password") || updated.PanelURL != landing.PanelURL {
+				t.Fatalf("verified credentials were not saved for the same panel: %v", err)
+			}
+			if err := db.First(&duplicate, duplicate.ID).Error; err != nil || duplicate.PanelToken != updated.PanelToken {
+				t.Fatalf("credentials were not synchronized to the alias: %v", err)
+			}
+			if err := db.First(&unrelated, unrelated.ID).Error; err != nil || unrelated.PanelToken != landing.PanelToken {
+				t.Fatalf("unrelated panel was changed: %v", err)
+			}
+			var after []models.SubscriptionClientBinding
+			if err := db.Order("uuid").Find(&after).Error; err != nil || len(after) != len(before) {
+				t.Fatalf("updated bindings: %v", err)
+			}
+			for i, binding := range after {
+				expectedToken := updated.PanelToken
+				if binding.UUID == otherInbound.UUID {
+					expectedToken = otherInbound.Token
+				}
+				if binding.Token != expectedToken || binding.UUID != before[i].UUID || binding.Email != before[i].Email ||
+					binding.Upload != before[i].Upload || binding.Download != before[i].Download {
+					t.Fatalf("credential rotation modified client identity or usage for binding %d", i)
+				}
+			}
+			if len(addCalls) != 4 {
+				t.Fatal("credential rotation created new X-Panel clients")
+			}
+			legacyNode := models.Node{Name: "previously unmanaged", Link: landing.Link}
+			if err := db.Create(&legacyNode).Error; err != nil {
+				t.Fatal(err)
+			}
+			enroll := func(password string) *httptest.ResponseRecorder {
+				form := url.Values{
+					"id": {fmt.Sprint(legacyNode.ID)}, "name": {legacyNode.Name}, "link": {legacyNode.Link},
+					"xpanel": {fmt.Sprintf(`{"panel_url":%q,"username":"mock-admin","password":%q,"totp_seed":"JBSWY3DPEHPK3PXP"}`, landing.PanelURL, password)},
+				}
+				return send("/node/update", "application/x-www-form-urlencoded", form.Encode())
+			}
+			expect(enroll("rejected-password"), 400)
+			if err := db.First(&legacyNode, legacyNode.ID).Error; err != nil || legacyNode.Managed || legacyNode.PanelToken != "" {
+				t.Fatalf("failed onboarding changed the old node: %v", err)
+			}
+			expect(enroll("rotated-password"), 200)
+			if err := db.First(&legacyNode, legacyNode.ID).Error; err != nil || !legacyNode.Managed ||
+				legacyNode.PanelURL != landing.PanelURL || legacyNode.PanelToken == "" {
+				t.Fatalf("existing node could not enable management: %v", err)
+			}
+			if len(addCalls) != 4 {
+				t.Fatal("onboarding created a remote client unexpectedly")
+			}
+		})
+	}
+}

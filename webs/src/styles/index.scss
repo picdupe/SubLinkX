@@ -157,6 +157,32 @@ body {
 	padding: 8px 24px 22px;
 }
 
+.el-overlay-dialog:has(> .el-dialog:not(.is-fullscreen)) {
+	display: flex;
+	box-sizing: border-box;
+	padding: 16px;
+	overflow: hidden;
+}
+
+.el-dialog:not(.is-fullscreen) {
+	display: flex;
+	flex-direction: column;
+	max-height: calc(100dvh - 32px);
+	margin: auto;
+
+	> .el-dialog__header,
+	> .el-dialog__footer {
+		flex-shrink: 0;
+	}
+
+	> .el-dialog__body {
+		min-height: 0;
+		max-height: none;
+		overflow-y: auto;
+		overscroll-behavior: contain;
+	}
+}
+
 .el-message-box {
 	width: min(440px, calc(100vw - 32px));
 	padding: 0 0 18px;
@@ -312,7 +338,7 @@ html.dark .el-message-box {
 
 	.el-dialog {
 		width: calc(100vw - 32px) !important;
-		margin: 16px auto;
+		margin: auto;
 	}
 
 	.el-dialog__header {

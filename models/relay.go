@@ -29,17 +29,18 @@ type RelayServer struct {
 // RelayRoute connects a public relay listener to an existing SublinkX node.
 type RelayRoute struct {
 	gorm.Model
-	Subscriptions  []Subcription `gorm:"many2many:subcription_relay_routes;" json:"-"`
-	Name           string        `gorm:"size:100;not null" json:"name"`
-	RelayServerID  uint          `gorm:"not null;uniqueIndex:ux_relay_server_protocol_port;index" json:"relay_server_id"`
-	LandingNodeID  int           `gorm:"not null;index" json:"landing_node_id"`
-	Protocol       string        `gorm:"size:10;not null;uniqueIndex:ux_relay_server_protocol_port;default:tcp" json:"protocol"`
-	ListenAddress  string        `gorm:"size:64;not null;default:0.0.0.0" json:"listen_address"`
-	ListenPort     uint16        `gorm:"not null;uniqueIndex:ux_relay_server_protocol_port" json:"listen_port"`
-	Enabled        bool          `gorm:"not null;default:true;index" json:"enabled"`
-	PublishEnabled bool          `gorm:"not null;default:false;index" json:"publish_enabled"`
-	Priority       int           `gorm:"not null;default:0" json:"priority"`
-	Description    string        `gorm:"type:text" json:"description"`
+	Subscriptions     []Subcription `gorm:"many2many:subcription_relay_routes;" json:"-"`
+	Name              string        `gorm:"size:100;not null" json:"name"`
+	RelayServerID     uint          `gorm:"not null;uniqueIndex:ux_relay_server_protocol_port;index" json:"relay_server_id"`
+	LandingNodeID     int           `gorm:"not null;index" json:"landing_node_id"`
+	Protocol          string        `gorm:"size:10;not null;uniqueIndex:ux_relay_server_protocol_port;default:tcp" json:"protocol"`
+	ListenAddress     string        `gorm:"size:64;not null;default:0.0.0.0" json:"listen_address"`
+	ListenPort        uint16        `gorm:"not null;uniqueIndex:ux_relay_server_protocol_port" json:"listen_port"`
+	Enabled           bool          `gorm:"not null;default:true;index" json:"enabled"`
+	PublishEnabled    bool          `gorm:"not null;default:false;index" json:"publish_enabled"`
+	Priority          int           `gorm:"not null;default:0" json:"priority"`
+	TrafficMultiplier int           `gorm:"not null;default:1" json:"traffic_multiplier"`
+	Description       string        `gorm:"type:text" json:"description"`
 }
 
 type RelayConfigRevision struct {

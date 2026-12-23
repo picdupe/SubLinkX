@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sublink/api"
 	"sublink/middlewares"
 	"sublink/models"
 	"sublink/routers"
@@ -206,6 +207,7 @@ func Run(port int) {
 	routers.Templates(r)
 	routers.Version(r, version)
 	routers.Relay(r)
+	api.StartSubscriptionQuotaMonitor()
 	// 启动服务
 	r.Run(fmt.Sprintf("0.0.0.0:%d", port))
 }

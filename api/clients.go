@@ -59,6 +59,9 @@ func GetClient(c *gin.Context) {
 				client = "v2ray"
 			}
 		}
+		if info := subscriptionQuotaInfo(sub.ID); info != "" {
+			c.Header("Subscription-Userinfo", info)
+		}
 		switch client {
 		case "clash":
 			writeClash(c, sub)
@@ -88,10 +91,19 @@ func subscriptionLinks(sub models.Subcription) ([]string, error) {
 }
 
 func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, error) {
-	originalLinks, originalNames, err := subscriptionNodeLinksWithNames(sub.Nodes)
+	links, names, routeIDs, err := buildSubscriptionLinks(sub)
 	if err != nil {
 		return nil, nil, err
 	}
+	return filterSubscriptionBindings(sub.ID, links, names, routeIDs)
+}
+
+func buildSubscriptionLinks(sub models.Subcription) ([]string, []string, []uint, error) {
+	originalLinks, originalNames, err := subscriptionNodeLinksWithNames(sub.Nodes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	routeIDs := make([]uint, len(originalLinks))
 	routes := make([]models.RelayRoute, 0, len(sub.RelayRoutes))
 	serverIDs := make([]uint, 0, len(sub.RelayRoutes))
 	nodeIDs := make([]int, 0, len(sub.RelayRoutes))
@@ -103,11 +115,11 @@ func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, err
 		}
 	}
 	if len(routes) == 0 {
-		return originalLinks, originalNames, nil
+		return originalLinks, originalNames, routeIDs, nil
 	}
 	var servers []models.RelayServer
 	if err := models.DB.Where("id IN ? AND enabled = ?", serverIDs, true).Find(&servers).Error; err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	serverByID := make(map[uint]models.RelayServer, len(servers))
 	for _, server := range servers {
@@ -115,7 +127,7 @@ func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, err
 	}
 	var landingNodes []models.Node
 	if err := models.DB.Where("id IN ?", nodeIDs).Find(&landingNodes).Error; err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	nodeByID := make(map[int]models.Node, len(landingNodes))
 	for _, landing := range landingNodes {
@@ -135,12 +147,13 @@ func subscriptionLinksWithNames(sub models.Subcription) ([]string, []string, err
 		displayName := strings.TrimSpace(landing.Name + " | " + route.Name)
 		link, err := services.BuildRelaySubscriptionLink(landing.Link, server.PublicHost, route.ListenPort, displayName, route.Protocol)
 		if err != nil {
-			return nil, nil, fmt.Errorf("派生中转线路 %q 失败: %w", route.Name, err)
+			return nil, nil, nil, fmt.Errorf("派生中转线路 %q 失败: %w", route.Name, err)
 		}
 		relayLinks = append(relayLinks, link)
+		routeIDs = append(routeIDs, route.ID)
 		relayNames = append(relayNames, displayName)
 	}
-	return append(originalLinks, relayLinks...), append(originalNames, relayNames...), nil
+	return append(originalLinks, relayLinks...), append(originalNames, relayNames...), routeIDs, nil
 }
 
 func subscriptionNodeLinks(nodes []models.Node) ([]string, error) {

@@ -16,6 +16,7 @@ interface Node {
   Name: string;
   Link: string;
   CreateDate: string;
+  managed?: boolean
   GroupNodes?: GroupNode[]; // 分组信息
   
 }
@@ -30,6 +31,9 @@ onMounted(async() => {  // 页面开始执行函数
    getnodes()
    GetGroups()
 })
+const manageNode = ref(false);
+const editingManagedNode = ref(false);
+const nodePanel = ref({ panel_url: '', username: '', password: '', totp_seed: '' });
 const dialogMode = ref<'add' | 'edit'>('add');
 
 // --- 表格选择与操作相关数据 ---
@@ -101,6 +105,8 @@ async function GetGroups() {
 
 
 const handleAddNode = () => {
+  manageNode.value = false;
+  nodePanel.value = { panel_url: '', username: '', password: '', totp_seed: '' };
   dialogMode.value = 'add';
   Nodedialog.value = true;
   NodeForm.value = {
@@ -116,6 +122,9 @@ const handleAddNode = () => {
 const handleEditNode = (row: Node) => {  
   // NodeNewNameInput.value = row.Name; // 编辑时使用原名称
   // NodeNewLinkInput.value = row.Link; // 编辑时使用原链接
+  manageNode.value = false;
+  editingManagedNode.value = row.managed === true;
+  nodePanel.value = { panel_url: '', username: '', password: '', totp_seed: '' };
   dialogMode.value = 'edit';
   Nodedialog.value = true;
   NodeForm.value = {
@@ -126,6 +135,8 @@ const handleEditNode = (row: Node) => {
     GroupName: (row.GroupNodes || []).map(g => g.Name),
   };
   SelectionNodeGroups.value = NodeForm.value.GroupName || [];
+  RadioGroup.value = allGroupNames.value.length > 0 ? '1' : '2';
+  NodeGroupInput.value = '';
   SelectionNode.value = row.Name;
 };
 const SubmitNodeForm = async (row:any) => {
@@ -141,6 +152,7 @@ const SubmitNodeForm = async (row:any) => {
       for (const link of links) {
         await AddNodes({
           link,
+          xpanel: manageNode.value ? JSON.stringify(nodePanel.value) : '',
           group: RadioGroup.value === '1' ? SelectionNodeGroups.value.join(',') : NodeGroupInput.value,
         });
       }
@@ -150,6 +162,7 @@ const SubmitNodeForm = async (row:any) => {
         id:NodeForm.value.ID,
         name: NodeForm.value.Name, // 新名称
         link: NodeForm.value.Link, // 新链接
+        xpanel: manageNode.value ? JSON.stringify(nodePanel.value) : '',
         group: RadioGroup.value === '1' ? SelectionNodeGroups.value.join(',') : NodeGroupInput.value,
       });
       ElMessage.success(t('nodes.updateSuccess'));
@@ -157,7 +170,7 @@ const SubmitNodeForm = async (row:any) => {
 
 
   } catch (err) {
-    ElMessage.error(t('nodes.saveFailed', { action: t(isAdd ? 'nodes.addAction' : 'nodes.updateAction') }));
+    return; // The request interceptor displays the verification error.
   }
   getnodes();
   GetGroups();
@@ -440,6 +453,7 @@ watch(activeName, (newVal) => {
   <!-- 分组部分 -->
   <el-radio v-model="RadioGroup" label="1" v-if="allGroupNames.length > 0">{{ $t('nodes.chooseGroups') }}</el-radio>
   <el-radio v-model="RadioGroup" label="2">{{ $t('nodes.createGroup') }}</el-radio>
+  <el-checkbox v-model="manageNode">{{ $t(dialogMode === 'edit' && editingManagedNode ? 'nodes.updateManagedCredentials' : 'nodes.manageNode') }}</el-checkbox>
 
   <div v-if="RadioGroup === '1' && allGroupNames.length > 0">
     <el-select v-model="SelectionNodeGroups" multiple :placeholder="$t('nodes.groupPlaceholder')" class="default">
@@ -449,8 +463,19 @@ watch(activeName, (newVal) => {
 
   <el-input v-if="RadioGroup === '2'" v-model="NodeGroupInput" :placeholder="$t('nodes.groupNamePlaceholder')" class="default" />
 
-  <el-button type="primary" @click="SubmitNodeForm">{{ $t(dialogMode === 'add' ? 'nodes.addAction' : 'nodes.updateAction') }}</el-button>
-  <el-button @click="Nodedialog = false">{{ $t('common.cancel') }}</el-button>
+  <el-form v-if="manageNode" label-position="top">
+    <el-form-item v-if="dialogMode === 'add' || !editingManagedNode" :label="$t('subscriptions.xPanelURL')"><el-input v-model.trim="nodePanel.panel_url" placeholder="https://" /></el-form-item>
+    <el-form-item :label="$t('subscriptions.xPanelUsername')"><el-input v-model.trim="nodePanel.username" autocomplete="off" /></el-form-item>
+    <el-form-item :label="$t('subscriptions.xPanelPassword')"><el-input v-model="nodePanel.password" type="password" show-password autocomplete="new-password" /></el-form-item>
+    <el-form-item :label="$t('subscriptions.xPanelTOTP')"><el-input v-model.trim="nodePanel.totp_seed" type="password" show-password autocomplete="off" /></el-form-item>
+  </el-form>
+
+  <template #footer>
+    <div style="text-align: left">
+      <el-button type="primary" @click="SubmitNodeForm">{{ $t(dialogMode === 'add' ? 'nodes.addAction' : 'nodes.updateAction') }}</el-button>
+      <el-button @click="Nodedialog = false">{{ $t('common.cancel') }}</el-button>
+    </div>
+  </template>
 </el-dialog>
 
 

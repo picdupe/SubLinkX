@@ -39,7 +39,7 @@ func initSqlite(createInitialAdmin bool) error {
 	DB = db
 	if err := db.AutoMigrate(
 		&User{}, &SubLogs{}, &GroupNode{}, &Node{}, &RelayServer{}, &RelayRoute{},
-		&Subcription{}, &RelayConfigRevision{}, &RelayConfigTask{}, &RelayAgentEvent{},
+		&Subcription{}, &SubscriptionCreation{}, &SubscriptionQuota{}, &SubscriptionClientBinding{}, &XPanelRestartBatch{}, &RelayConfigRevision{}, &RelayConfigTask{}, &RelayAgentEvent{},
 	); err != nil {
 		return fmt.Errorf("migrate sqlite database: %w", err)
 	}

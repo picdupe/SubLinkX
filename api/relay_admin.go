@@ -28,16 +28,17 @@ type relayServerRequest struct {
 }
 
 type relayRouteRequest struct {
-	Name           string `json:"name"`
-	RelayServerID  uint   `json:"relay_server_id"`
-	LandingNodeID  int    `json:"landing_node_id"`
-	Protocol       string `json:"protocol"`
-	ListenAddress  string `json:"listen_address"`
-	ListenPort     uint16 `json:"listen_port"`
-	Enabled        bool   `json:"enabled"`
-	PublishEnabled bool   `json:"publish_enabled"`
-	Priority       int    `json:"priority"`
-	Description    string `json:"description"`
+	Name              string `json:"name"`
+	RelayServerID     uint   `json:"relay_server_id"`
+	LandingNodeID     int    `json:"landing_node_id"`
+	Protocol          string `json:"protocol"`
+	ListenAddress     string `json:"listen_address"`
+	ListenPort        uint16 `json:"listen_port"`
+	Enabled           bool   `json:"enabled"`
+	PublishEnabled    bool   `json:"publish_enabled"`
+	TrafficMultiplier *int   `json:"traffic_multiplier"`
+	Priority          int    `json:"priority"`
+	Description       string `json:"description"`
 }
 
 var errRelayRouteAssigned = errors.New("route is still assigned to subscriptions; remove it from subscriptions before deleting")
@@ -419,7 +420,10 @@ func RelayRouteUpdate(c *gin.Context) {
 		if err := ensureRelayLandingNode(tx, route.LandingNodeID); err != nil {
 			return err
 		}
-		if err := tx.Model(&existing).Select("Name", "RelayServerID", "LandingNodeID", "Protocol", "ListenAddress", "ListenPort", "Enabled", "PublishEnabled", "Priority", "Description").Updates(&route).Error; err != nil {
+		if req.TrafficMultiplier == nil {
+			route.TrafficMultiplier = existing.TrafficMultiplier
+		}
+		if err := tx.Model(&existing).Select("Name", "RelayServerID", "LandingNodeID", "Protocol", "ListenAddress", "ListenPort", "Enabled", "PublishEnabled", "Priority", "Description", "TrafficMultiplier").Updates(&route).Error; err != nil {
 			return err
 		}
 		config, err := services.RenderRelayConfig(tx, route.RelayServerID)
@@ -529,6 +533,9 @@ func relayRouteFromRequest(req relayRouteRequest) (models.RelayRoute, error) {
 	if req.Protocol == "" {
 		req.Protocol = "tcp"
 	}
+	if req.TrafficMultiplier != nil && (*req.TrafficMultiplier < 1 || *req.TrafficMultiplier > 100) {
+		return models.RelayRoute{}, fmt.Errorf("traffic multiplier must be between 1 and 100")
+	}
 	if req.Name == "" || len(req.Name) > 100 || len(req.Description) > 1000 || req.RelayServerID == 0 || req.LandingNodeID <= 0 || (req.Protocol != "tcp" && req.Protocol != "udp") || req.ListenPort == 0 {
 		return models.RelayRoute{}, errors.New("name, server, landing node, TCP/UDP protocol and port 1-65535 are required")
 	}
@@ -552,8 +559,13 @@ func relayRouteFromRequest(req relayRouteRequest) (models.RelayRoute, error) {
 	if err := services.ValidateRelayNodeLinkForProtocol(node.Link, req.Protocol); err != nil {
 		return models.RelayRoute{}, fmt.Errorf("landing node cannot be relayed: %w", err)
 	}
+	multiplier := 1
+	if req.TrafficMultiplier != nil {
+		multiplier = *req.TrafficMultiplier
+	}
 	return models.RelayRoute{
-		Name: req.Name, RelayServerID: req.RelayServerID, LandingNodeID: req.LandingNodeID,
+		TrafficMultiplier: multiplier,
+		Name:              req.Name, RelayServerID: req.RelayServerID, LandingNodeID: req.LandingNodeID,
 		Protocol: req.Protocol, ListenAddress: req.ListenAddress, ListenPort: req.ListenPort,
 		Enabled: req.Enabled, PublishEnabled: req.PublishEnabled, Priority: req.Priority, Description: req.Description,
 	}, nil

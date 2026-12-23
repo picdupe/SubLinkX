@@ -5,8 +5,162 @@ import {getSubs,AddSub,DelSub,UpdateSub,getSubToken} from "@/api/subcription/sub
 import {getTemp} from "@/api/subcription/temp"
 import {getNodes} from "@/api/subcription/node"
 import { listRelayRoutes, listRelayServers } from "@/api/relay"
+import request from "@/utils/request"
 import QrcodeVue from 'qrcode.vue'
 import { VueDraggable } from 'vue-draggable-plus'
+
+interface QuotaClient {
+  uuid: string
+  rename_target?: string
+  rename_state?: string
+  rename_attempt: number
+  rename_error?: string
+  email: string
+  node_name: string
+  route_name: string
+  relay_route_id: number
+  source_uuid?: string
+  upload: number
+  download: number
+}
+
+const quotaUnits = [
+  { label: 'B', bytes: 1 },
+  { label: 'KiB', bytes: 1024 },
+  { label: 'MiB', bytes: 1024 ** 2 },
+  { label: 'GiB', bytes: 1024 ** 3 },
+  { label: 'TiB', bytes: 1024 ** 4 }
+]
+const defaultQuotaUnit = 1024 ** 3
+
+function quotaBytes(amount: number | undefined, unit: number, minimum: number) {
+  const bytes = (amount ?? NaN) * unit
+  return Number.isSafeInteger(bytes) && bytes >= minimum ? bytes : undefined
+}
+
+const quotaVisible = ref(false)
+const quotaSubscriptionID = ref(0)
+const quotaBusy = ref(false)
+const quotaAmount = ref<number | undefined>(0)
+const quotaUnit = ref(defaultQuotaUnit)
+const quotaExhausted = ref(false)
+const quotaRecovering = ref(false)
+const quotaProvisioning = ref(false)
+const quotaTrafficUnavailable = ref(false)
+const quotaRestarts = ref<{ id: number; panel_url: string; state: string; attempt: number; recoverable: boolean }[]>([])
+const quotaClients = ref<QuotaClient[]>([])
+const quotaPath = () => `/api/v1/subcription/${quotaSubscriptionID.value}/quota`
+
+async function loadQuota() {
+  const { data } = await request({ url: quotaPath(), method: "get" })
+  const total = data.quota.total_bytes
+  quotaUnit.value = total === 0 ? defaultQuotaUnit : [...quotaUnits].reverse().find(unit => total % unit.bytes === 0)?.bytes ?? 1
+  quotaAmount.value = total / quotaUnit.value
+  quotaExhausted.value = data.quota.exhausted
+  quotaRecovering.value = data.quota.recovering
+  quotaProvisioning.value = data.quota.provisioning
+  quotaTrafficUnavailable.value = data.quota.traffic_unavailable
+  quotaRestarts.value = data.restart_batches || []
+  quotaClients.value = data.clients || []
+}
+
+async function changeQuota(action: () => Promise<unknown>) {
+  if (quotaBusy.value) return
+  quotaBusy.value = true
+  try {
+    await action()
+    await loadQuota()
+  } catch {
+    // The request interceptor displays the error.
+  } finally {
+    quotaBusy.value = false
+  }
+}
+
+function openQuota(id: number) {
+  if (quotaBusy.value) return
+  quotaSubscriptionID.value = id
+  quotaAmount.value = 0
+  quotaUnit.value = defaultQuotaUnit
+  quotaExhausted.value = false
+  quotaRecovering.value = false
+  quotaProvisioning.value = false
+  quotaTrafficUnavailable.value = false
+  quotaRestarts.value = []
+  quotaClients.value = []
+  quotaVisible.value = true
+  void changeQuota(() => Promise.resolve())
+}
+
+function refreshQuota() {
+  if (quotaBusy.value) return
+  quotaBusy.value = true
+  void (async () => {
+    try {
+      await request({ url: quotaPath() + '/refresh', method: 'post' })
+    } catch {
+      // The request interceptor displays the panel failure.
+    } finally {
+      try {
+        await loadQuota()
+      } catch {
+        // The request interceptor displays the status request failure.
+      } finally {
+        quotaBusy.value = false
+      }
+    }
+  })()
+}
+
+watch([quotaVisible, quotaRecovering], ([visible, recovering], _, onCleanup) => {
+  if (!visible || !recovering) return
+  const timer = setInterval(() => {
+    if (!quotaBusy.value) void changeQuota(() => Promise.resolve())
+  }, 3000)
+  onCleanup(() => clearInterval(timer))
+})
+
+async function recoverClientRename(uuid: string, attempt: number, action: 'confirm' | 'retry') {
+  if (quotaBusy.value) return
+  quotaBusy.value = true
+  try {
+    await request({ url: `${quotaPath()}/clients/${uuid}/rename/recover`, method: 'post', data: { action, attempt } })
+  } catch {
+    // The interceptor displays the failure and the refreshed row retains it.
+  } finally {
+    try {
+      await loadQuota()
+    } catch {
+      // The interceptor displays the status request failure.
+    } finally {
+      quotaBusy.value = false
+    }
+  }
+}
+
+async function recoverQuotaRestart(batch: number, attempt: number, action: "confirm" | "retry") {
+  const path = quotaPath()
+  try {
+    await ElMessageBox.confirm(t(action === "confirm" ? "subscriptions.confirmExternalRestart" : "subscriptions.confirmRetryRestart"), t("subscriptions.quota"), { type: "warning" })
+  } catch {
+    return
+  }
+  if (path !== quotaPath() || !quotaVisible.value) return
+  await changeQuota(() => request({
+    url: `${path}/restart/${batch}/recover`, method: "post", data: { action, attempt },
+  }))
+}
+
+function saveQuota() {
+  const total = quotaBytes(quotaAmount.value, quotaUnit.value, 0)
+  if (total === undefined) {
+    ElMessage.warning(t('subscriptions.invalidQuota'))
+    return
+  }
+  void changeQuota(() => request({
+    url: quotaPath(), method: "put", data: { total_bytes: total },
+  }))
+}
 
 interface Sub {
   ID: number;
@@ -38,6 +192,7 @@ interface Node {
   Name: string;
   Link: string;
   CreateDate: string;
+  managed?: boolean;
 }
 interface Config {
   clash: string;
@@ -63,6 +218,16 @@ const Clash = ref('')
 const Surge = ref('')
 const subMode = ref<'add' | 'edit'>('add')
 const subTitle = computed(() => t(subMode.value === 'add' ? 'subscriptions.addTitle' : 'subscriptions.editTitle'))
+const manageUsage = ref(false)
+const creationKey = ref('')
+const pendingCreationKey = 'sublinkx.pendingSubscriptionCreation'
+const hasPendingCreation = ref(false)
+function newCreationKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+const savingSubscription = ref(false)
+const creationQuotaAmount = ref<number>()
+const creationQuotaUnit = ref(defaultQuotaUnit)
 const Subname = ref('')
 const oldSubname = ref('')
 const dialogVisible = ref(false)
@@ -79,6 +244,15 @@ const selectedRelayRouteIDs = ref<number[]>([])
 const selectedNodeIDs = computed(() => new Set(
   NodesList.value.filter((item) => value1.value.includes(item.Name)).map((item) => item.ID)
 ))
+const canManageUsage = computed(() => {
+  const direct = selectedOutputNodeNames.value.map(name => NodesList.value.find(node => node.Name === name))
+  const relay = selectedRelayRouteIDs.value.map(id => {
+    const route = relayRouteList.value.find(item => Number(item.ID) === Number(id))
+    return NodesList.value.find(node => Number(node.ID) === Number(route?.landing_node_id))
+  })
+  const selected = [...direct, ...relay]
+  return selected.length > 0 && selected.every(node => node?.managed === true)
+})
 const canConfigureRealityKem = computed(() => NodesList.value.some((item) => {
   const includedByOriginal = selectedOutputNodeNames.value.includes(item.Name)
   const includedByRelay = selectedRelayRouteIDs.value.some((routeID) => {
@@ -199,7 +373,36 @@ onMounted(async () => {
 })
 
 
+async function cancelPendingCreation() {
+  if (savingSubscription.value) return
+  const key = creationKey.value
+  try {
+    await ElMessageBox.confirm(t('subscriptions.cancelPendingCreationPrompt'), t('subscriptions.cancelPendingCreation'), { type: 'warning' })
+  } catch {
+    return
+  }
+  if (savingSubscription.value || key !== creationKey.value) return
+  savingSubscription.value = true
+  try {
+    await request({ url: '/api/v1/subcription/creation-cancel', method: 'post', data: { key } })
+    sessionStorage.removeItem(pendingCreationKey)
+    hasPendingCreation.value = false
+    creationKey.value = newCreationKey()
+  } catch {
+    // The request interceptor displays the error.
+  } finally {
+    savingSubscription.value = false
+  }
+}
+
 const addSubs = async ()=>{
+  if (savingSubscription.value) return
+  if (subMode.value === 'add' && manageUsage.value && !canManageUsage.value) {
+    ElMessage.warning(t('subscriptions.managedNodesRequired'))
+    return
+  }
+  savingSubscription.value = true
+  try {
     const config = JSON.stringify({
     "clash": Clash.value.trim(),
     "surge": Surge.value.trim(),
@@ -209,12 +412,23 @@ const addSubs = async ()=>{
 
   })
   if (subMode.value === 'add') {
+    const total = quotaBytes(creationQuotaAmount.value, creationQuotaUnit.value, 1)
+    if (manageUsage.value && total === undefined) {
+      ElMessage.warning(t('subscriptions.invalidQuota'))
+      return
+    }
+    sessionStorage.setItem(pendingCreationKey, creationKey.value)
+    hasPendingCreation.value = true
     await AddSub({
       config: config,
       name: Subname.value.trim(),
+      creation_key: creationKey.value,
+      xpanel_usage: manageUsage.value ? JSON.stringify({ total_bytes: total }) : '',
       nodes: selectedOutputNodeNames.value.join(','),
       relay_routes: selectedRelayRouteIDs.value.join(',')
     })
+    sessionStorage.removeItem(pendingCreationKey)
+    hasPendingCreation.value = false
     getsubs()
     ElMessage.success(t('subscriptions.addSuccess'));
   }else{
@@ -230,6 +444,9 @@ const addSubs = async ()=>{
   }
 
     dialogVisible.value = false;
+  } finally {
+    savingSubscription.value = false
+  }
 }
 
 const multipleSelection = ref<Sub[]>([])
@@ -259,8 +476,35 @@ const toggleSelection = () => {
   table.value.clearSelection()
 }
 
-const handleAddSub = ()=>{
+const handleAddSub = async ()=>{
+  if (savingSubscription.value) return
+  const pendingKey = sessionStorage.getItem(pendingCreationKey)
+  hasPendingCreation.value = !!pendingKey
+  if (pendingKey) {
+    savingSubscription.value = true
+    try {
+      const { data } = await request({
+        url: "/api/v1/subcription/creation-status",
+        method: "get",
+        params: { key: pendingKey },
+      })
+      if (data.created) {
+        sessionStorage.removeItem(pendingCreationKey)
+        await getsubs()
+        ElMessage.success(t('subscriptions.recoveredCreation'))
+        return
+      }
+    } catch {
+      return
+    } finally {
+      savingSubscription.value = false
+    }
+  }
+  creationKey.value = pendingKey || newCreationKey()
   subMode.value = 'add'
+  manageUsage.value = false
+  creationQuotaAmount.value = undefined
+  creationQuotaUnit.value = defaultQuotaUnit
   Subname.value = ''
   oldSubname.value = ''
   checkList.value = []
@@ -462,6 +706,50 @@ const toggleSelect = (name: string) => {
 </script>
 
 <template>
+  <el-dialog v-model="quotaVisible" :title="t('subscriptions.quota')" width="min(840px, 94vw)">
+    <el-form label-position="top" :disabled="quotaBusy">
+      <el-form-item :label="t('subscriptions.totalQuotaBytes')">
+        <el-input-number v-model="quotaAmount" :min="0" :max="Math.floor(Number.MAX_SAFE_INTEGER / quotaUnit)" :precision="0" />
+        <el-select v-model="quotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
+          <el-option v-for="unit in quotaUnits" :key="unit.bytes" :label="unit.label" :value="unit.bytes" />
+        </el-select>
+        <el-button type="primary" @click="saveQuota">{{ t('common.confirm') }}</el-button>
+      </el-form-item>
+      <el-alert v-if="quotaProvisioning" :title="t('subscriptions.xPanelProvisioning')" type="info" :closable="false" />
+      <div v-for="batch in quotaRestarts" :key="batch.id">
+        <el-alert :title="t(batch.state === 'sending' ? 'subscriptions.xrayRestartUnconfirmed' : 'subscriptions.xrayRestartPending')" :description="batch.panel_url" type="warning" :closable="false" />
+        <template v-if="batch.recoverable">
+          <el-button @click="recoverQuotaRestart(batch.id, batch.attempt, 'confirm')">{{ t('subscriptions.resumeRestartConfirmation') }}</el-button>
+          <el-button type="warning" @click="recoverQuotaRestart(batch.id, batch.attempt, 'retry')">{{ t('subscriptions.retryXrayRestart') }}</el-button>
+        </template>
+      </div>
+      <el-alert v-if="quotaRecovering" :title="t('subscriptions.quotaRecovering')" type="info" :closable="false" />
+      <el-alert v-else-if="quotaExhausted" :title="t(quotaTrafficUnavailable ? 'subscriptions.quotaTrafficUnavailable' : 'subscriptions.quotaExhausted')"  type="warning" :closable="false" />
+      <el-table :data="quotaClients" row-key="uuid">
+        <el-table-column :label="t('subscriptions.client')" min-width="230">
+          <template #default="{ row }">
+            <template v-if="row.source_uuid">
+              <div>{{ row.node_name || row.source_uuid }} · {{ row.relay_route_id ? `Relay (${row.route_name || ('#' + row.relay_route_id)})` : 'Direct' }}</div>
+              <div class="quota-client-identifier">{{ row.email }}</div>
+              <div v-if="row.rename_target" class="quota-client-rename">
+                <div>{{ t('subscriptions.renameTarget', { target: row.rename_target }) }}</div>
+                <div v-if="row.rename_error">{{ row.rename_error }}</div>
+                <el-button v-if="row.rename_state !== 'ready'" link type="primary" @click="recoverClientRename(row.uuid, row.rename_attempt, 'confirm')">{{ t('subscriptions.confirmRename') }}</el-button>
+                <el-button v-if="row.rename_state === 'rejected'" link type="warning" @click="recoverClientRename(row.uuid, row.rename_attempt, 'retry')">{{ t('subscriptions.retryRejectedRename') }}</el-button>
+              </div>
+            </template>
+            <template v-else>{{ row.email }}</template>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('subscriptions.usedBytes')" min-width="130">
+          <template #default="{ row }">{{ row.upload + row.download }}</template>
+        </el-table-column>
+      </el-table>
+    </el-form>
+    <template #footer>
+      <el-button :disabled="quotaBusy" @click="refreshQuota">{{ t('subscriptions.refreshUsage') }}</el-button>
+    </template>
+  </el-dialog>
   <div class="management-page">
     <el-dialog
       v-model="Qrdialog"
@@ -528,6 +816,17 @@ const toggleSelect = (name: string) => {
     width="min(820px, 94vw)"
   >
   <el-input v-model="Subname" :placeholder="t('subscriptions.namePlaceholder')" />
+  <div v-if="!oldSubname">
+    <el-switch v-model="manageUsage" :disabled="!manageUsage && !canManageUsage" :active-text="t('subscriptions.manageUsage')" />
+    <el-form v-if="manageUsage" label-position="top">
+      <el-form-item :label="t('subscriptions.managedTotalBytes')">
+        <el-input-number v-model="creationQuotaAmount" :min="1" :max="Math.floor(Number.MAX_SAFE_INTEGER / creationQuotaUnit)" :precision="0" />
+        <el-select v-model="creationQuotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
+          <el-option v-for="unit in quotaUnits" :key="unit.bytes" :label="unit.label" :value="unit.bytes" />
+        </el-select>
+      </el-form-item>
+    </el-form>
+  </div>
   
   <el-row >
   <el-tag type="primary">{{ t('subscriptions.templateSelect', { client: 'Clash' }) }}</el-tag>
@@ -608,7 +907,8 @@ const toggleSelect = (name: string) => {
     <template #footer>
       <div class="dialog-footer">
         <el-button @click="dialogVisible = false">{{ t('common.close') }}</el-button>
-        <el-button type="primary" @click="addSubs">{{ t('common.confirm') }}</el-button>
+        <el-button v-if="subMode === 'add' && hasPendingCreation" :disabled="savingSubscription" @click="cancelPendingCreation">{{ t('subscriptions.cancelPendingCreation') }}</el-button>
+        <el-button type="primary" :loading="savingSubscription" @click="addSubs">{{ t('common.confirm') }}</el-button>
       </div>
     </template>
   </el-dialog>
@@ -643,10 +943,11 @@ const toggleSelect = (name: string) => {
     <el-table-column prop="CreatedAt" :label="t('subscriptions.createdAt')" sortable>
       <template #default="{ row }">{{ formatDateTime(row.CreatedAt) }}</template>
     </el-table-column>
-    <el-table-column :label="t('subscriptions.actions')" fixed="right" width="120">
+    <el-table-column :label="t('subscriptions.actions')" fixed="right" min-width="160" align="center">
       <template #default="scope">
         <div v-if="scope.row.Nodes">
           <div class="subscription-row-actions">
+            <el-button link type="primary" size="small" @click="openQuota(scope.row.ID)">{{ t('subscriptions.quota') }}</el-button>
             <el-button link type="primary" size="small" @click="handleIplogs(scope.row)">{{ t('subscriptions.logs') }}</el-button>
             <el-button link type="primary" size="small" @click="handleEdit(scope.row)">{{ t('common.edit') }}</el-button>
             <el-button link type="primary" size="small" @click="handleDel(scope.row)">{{ t('common.delete') }}</el-button>
@@ -681,6 +982,17 @@ const toggleSelect = (name: string) => {
 </template>
 
 <style scoped>
+.quota-client-identifier {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.quota-client-rename {
+  color: var(--el-color-warning);
+  overflow-wrap: anywhere;
+}
+
 .subscription-qrcode {
   display: flex;
   justify-content: center;
@@ -744,11 +1056,11 @@ const toggleSelect = (name: string) => {
   display: flex;
   align-items: center;
   justify-content: center;
-  flex-wrap: nowrap;
-  white-space: nowrap;
+  flex-wrap: wrap;
+  gap: 4px 10px;
 }
 
 .subscription-row-actions :deep(.el-button + .el-button) {
-  margin-left: 6px;
+  margin-left: 0;
 }
 </style>

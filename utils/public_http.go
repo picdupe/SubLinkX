@@ -94,16 +94,29 @@ func validatePublicHTTPURL(u *url.URL) error {
 
 // FetchPublicHTTP retrieves a bounded HTTP response from public IP addresses only.
 // It resolves and validates each destination at dial time, including redirects.
+func ValidatePublicHTTPURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid remote URL")
+	}
+	return validatePublicHTTPURL(u)
+}
+
 func FetchPublicHTTP(rawURL string, maxBytes int64) ([]byte, error) {
+	body, _, err := FetchPublicHTTPWithHeaders(rawURL, maxBytes)
+	return body, err
+}
+
+func FetchPublicHTTPWithHeaders(rawURL string, maxBytes int64) ([]byte, http.Header, error) {
 	if maxBytes <= 0 || maxBytes == int64(^uint64(0)>>1) {
-		return nil, fmt.Errorf("response size limit must be positive")
+		return nil, nil, fmt.Errorf("response size limit must be positive")
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid remote URL")
+		return nil, nil, fmt.Errorf("invalid remote URL")
 	}
 	if err := validatePublicHTTPURL(u); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	client := &http.Client{
 		Timeout: 15 * time.Second,
@@ -122,18 +135,41 @@ func FetchPublicHTTP(rawURL string, maxBytes int64) ([]byte, error) {
 	}
 	resp, err := client.Get(u.String())
 	if err != nil {
-		return nil, fmt.Errorf("fetch remote URL failed")
+		return nil, nil, fmt.Errorf("fetch remote URL failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("remote URL returned HTTP %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("remote URL returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read remote response failed")
+		return nil, nil, fmt.Errorf("read remote response failed")
 	}
 	if int64(len(body)) > maxBytes {
-		return nil, fmt.Errorf("remote response exceeds size limit")
+		return nil, nil, fmt.Errorf("remote response exceeds size limit")
 	}
-	return body, nil
+	return body, resp.Header.Clone(), nil
+}
+
+func DoPublicPanelRequest(req *http.Request) (*http.Response, error) {
+	if err := validatePublicHTTPURL(req.URL); err != nil {
+		return nil, err
+	}
+	if req.URL.Scheme != "https" {
+		return nil, fmt.Errorf("panel requests require HTTPS")
+	}
+	transport := &http.Transport{
+		DialContext:           publicHTTPDialContext,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return client.Do(req)
 }

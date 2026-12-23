@@ -89,6 +89,7 @@
       <el-form label-position="top">
         <el-form-item :label="t('relay.routeName')"><el-input v-model="routeForm.name" maxlength="100" /></el-form-item>
         <el-form-item :label="t('relay.server')"><el-select v-model="routeForm.relay_server_id" class="full-width"><el-option v-for="item in servers" :key="item.ID" :label="item.name" :value="item.ID" /></el-select></el-form-item>
+        <el-form-item :label="t('relay.trafficMultiplier')"><el-input-number v-model="routeForm.traffic_multiplier" :min="1" :max="100" :precision="0" /></el-form-item>
         <el-form-item :label="t('relay.landingNode')"><el-select v-model="routeForm.landing_node_id" class="full-width"><el-option v-for="item in nodes" :key="item.ID" :label="item.Name" :value="item.ID" /></el-select></el-form-item>
         <el-form-item :label="t('relay.transport')"><el-select v-model="routeForm.protocol" class="full-width"><el-option :label="t('relay.tcpHaproxy')" value="tcp" /><el-option :label="t('relay.udpAgent')" value="udp" /></el-select></el-form-item>
         <el-row :gutter="14">
@@ -213,6 +214,7 @@ interface RelayRoute {
   name: string;
   relay_server_id: number;
   landing_node_id: number;
+  traffic_multiplier: number;
   protocol: "tcp" | "udp";
   listen_address: string;
   listen_port: number;
@@ -245,7 +247,7 @@ const revisions = ref<any[]>([]);
 const editingServer = ref<number | null>(null);
 const editingRoute = ref<number | null>(null);
 const serverForm = reactive({ name: "", public_host: "", enabled: true });
-const routeForm = reactive({ name: "", relay_server_id: 0, landing_node_id: 0, protocol: "tcp", listen_address: "0.0.0.0", listen_port: 443, enabled: true, publish_enabled: false, priority: 0, description: "" });
+const routeForm = reactive({ name: "", relay_server_id: 0, landing_node_id: 0, protocol: "tcp", listen_address: "0.0.0.0", listen_port: 443, enabled: true, publish_enabled: false, priority: 0, traffic_multiplier: 1, description: "" });
 
 async function loadAll() {
   loading.value = true;
@@ -358,7 +360,7 @@ function removeServer(row: RelayServer) {
 
 function openRouteDialog(row?: RelayRoute) {
   editingRoute.value = row?.ID ?? null;
-  Object.assign(routeForm, row ? { ...row } : { name: "", relay_server_id: servers.value[0]?.ID || 0, landing_node_id: nodes.value[0]?.ID || 0, protocol: "tcp", listen_address: "0.0.0.0", listen_port: 443, enabled: true, publish_enabled: false, priority: 0, description: "" });
+  Object.assign(routeForm, row ? { ...row } : { name: "", relay_server_id: servers.value[0]?.ID || 0, landing_node_id: nodes.value[0]?.ID || 0, protocol: "tcp", listen_address: "0.0.0.0", listen_port: 443, enabled: true, publish_enabled: false, priority: 0, traffic_multiplier: 1, description: "" });
   routeDialog.value = true;
 }
 

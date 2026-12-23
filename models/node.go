@@ -18,6 +18,9 @@ type Node struct {
 	gorm.Model
 	ID         int
 	Name       string
+	Managed    bool   `gorm:"not null;default:false" json:"managed"`
+	PanelURL   string `json:"-"`
+	PanelToken string `json:"-"`
 	Link       string
 	GroupNodes []GroupNode `gorm:"many2many:group_node_nodes"` // 反向关联字段
 }
@@ -111,6 +114,8 @@ func GetGroupNodeList() ([]GroupNode, error) {
 
 /* 下面为节点的增删改查 */
 
+var ErrManagedNodeAlreadyExists = errors.New("This managed node already exists; edit the node to update its X-Panel credentials")
+
 // 添加节点的方法
 func (n *Node) Add() error {
 	// 检查节点是否已存在
@@ -120,8 +125,21 @@ func (n *Node) Add() error {
 		return result.Error // 如果查询出错，返回错误
 	}
 	if result.RowsAffected > 0 {
-		// log.Println("节点已经存在")
-		return nil // 如果节点已经存在就跳过
+		if n.Managed {
+			if existingNode.Managed {
+				return ErrManagedNodeAlreadyExists
+			}
+			update := DB.Model(&existingNode).Where("managed = ?", false).
+				Updates(map[string]any{"managed": true, "panel_url": n.PanelURL, "panel_token": n.PanelToken})
+			if update.Error != nil {
+				return update.Error
+			}
+			if update.RowsAffected != 1 {
+				return ErrManagedNodeAlreadyExists
+			}
+		}
+		n.ID = existingNode.ID
+		return nil
 	}
 	return DB.Model(n).Create(n).Error // 使用 GORM 创建新的节点记录
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -113,6 +114,27 @@ func NodeUpdadte(c *gin.Context) {
 		c.JSON(404, gin.H{"msg": "节点不存在"})
 		return
 	}
+	var updatedPanel models.Node
+	var inboundID int
+	sourceUUID := subscriptionNodeUUID(Newlink)
+	if raw := c.PostForm("xpanel"); raw != "" {
+		if currentNode.Managed {
+			oldProtocol, _, _ := strings.Cut(currentNode.Link, "://")
+			newProtocol, _, _ := strings.Cut(Newlink, "://")
+			if currentNode.PanelURL == "" || sourceUUID != subscriptionNodeUUID(currentNode.Link) || oldProtocol != newProtocol {
+				c.JSON(http.StatusBadRequest, gin.H{"msg": "Keep the existing X-Panel address, node UUID and protocol when updating credentials"})
+				return
+			}
+		}
+		updatedPanel.Link = Newlink
+		inboundID, err = verifyManagedNodeCredentials(c.Request.Context(), &updatedPanel, raw, currentNode.PanelURL, true)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"msg": err.Error()})
+			return
+		}
+		managedNodeCredentialsMu.Lock()
+		defer managedNodeCredentialsMu.Unlock()
+	}
 	linkChanged := currentNode.Link != Newlink
 	if linkChanged {
 		var referencedRoutes []models.RelayRoute
@@ -161,8 +183,47 @@ func NodeUpdadte(c *gin.Context) {
 		if err := tx.First(&current, index).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&current).Updates(map[string]any{"name": NewName, "link": Newlink}).Error; err != nil {
+		updates := map[string]any{"name": NewName, "link": Newlink}
+		if updatedPanel.PanelToken != "" {
+			if current.Managed != currentNode.Managed || current.Link != currentNode.Link || current.PanelURL != currentNode.PanelURL || current.PanelToken != currentNode.PanelToken {
+				return errors.New("Managed node changed during verification; reopen the editor")
+			}
+			updates["managed"] = true
+			updates["panel_url"] = updatedPanel.PanelURL
+			updates["panel_token"] = updatedPanel.PanelToken
+		}
+		if err := tx.Model(&current).Updates(updates).Error; err != nil {
 			return err
+		}
+		if updatedPanel.PanelToken != "" {
+			// Verification resolved this protocol and source UUID to exactly
+			// one inbound on the existing panel, including any local aliases.
+			panelURL := strings.TrimRight(updatedPanel.PanelURL, "/")
+			protocol, _, _ := strings.Cut(Newlink, "://")
+			var candidates []models.Node
+			if err := tx.Select("id", "link").Where("id <> ? AND managed = ? AND RTRIM(panel_url, '/') = ?", current.ID, true, panelURL).
+				Find(&candidates).Error; err != nil {
+				return err
+			}
+			var aliases []int
+			for _, candidate := range candidates {
+				candidateProtocol, _, _ := strings.Cut(candidate.Link, "://")
+				if candidateProtocol == protocol && subscriptionNodeUUID(candidate.Link) == sourceUUID {
+					aliases = append(aliases, candidate.ID)
+				}
+			}
+			if len(aliases) > 0 {
+				if err := tx.Model(&models.Node{}).Where("id IN ?", aliases).Update("panel_token", updatedPanel.PanelToken).Error; err != nil {
+					return err
+				}
+			}
+			err := tx.Model(&models.SubscriptionClientBinding{}).
+				Where("RTRIM(panel_url, '/') = ? AND source_uuid = ? AND inbound_id = ?",
+					panelURL, sourceUUID, inboundID).
+				Update("token", updatedPanel.PanelToken).Error
+			if err != nil {
+				return err
+			}
 		}
 		if !linkChanged {
 			return nil
@@ -343,8 +404,33 @@ func NodeAdd(c *gin.Context) {
 		return
 	}
 
+	if raw := c.PostForm("xpanel"); raw != "" {
+		var existing int64
+		if err := models.DB.Model(&models.Node{}).Where("name = ? AND link = ? AND managed = ?", n.Name, n.Link, true).Count(&existing).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"msg": "Could not check the existing managed node"})
+			return
+		}
+		if existing != 0 {
+			c.JSON(http.StatusConflict, gin.H{"msg": models.ErrManagedNodeAlreadyExists.Error()})
+			return
+		}
+		if err := configureManagedNode(c.Request.Context(), &n, raw); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"msg": err.Error()})
+			return
+		}
+	}
 	// 添加节点
+	if n.Managed {
+		managedNodeCredentialsMu.Lock()
+	}
 	err = n.Add()
+	if n.Managed {
+		managedNodeCredentialsMu.Unlock()
+	}
+	if errors.Is(err, models.ErrManagedNodeAlreadyExists) {
+		c.JSON(http.StatusConflict, gin.H{"msg": err.Error()})
+		return
+	}
 	if err != nil {
 		log.Println("添加节点失败:", err)
 		c.JSON(400, gin.H{

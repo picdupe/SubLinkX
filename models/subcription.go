@@ -1,6 +1,7 @@
 package models
 
 import (
+	"errors"
 	// 用于将配置解析为结构体
 	"strings" // 用于处理逗号分隔的字符串
 
@@ -12,6 +13,8 @@ type Subcription struct {
 	gorm.Model
 	ID                    int
 	Name                  string
+	CreationDigest        string       `gorm:"size:64" json:"-"`
+	CreationKey           *string      `gorm:"size:32;uniqueIndex" json:"-"`
 	AccessTokenHash       string       `gorm:"size:64;not null;default:''" json:"-"`
 	AccessTokenCiphertext string       `gorm:"type:text" json:"-"`
 	Config                string       `gorm:"type:text"` // Config 存储为 JSON 字符串
@@ -32,6 +35,10 @@ type SubscriptionConfig struct { // <--- 这里重命名了
 
 // Add 添加订阅
 func (sub *Subcription) Add() error {
+	return sub.AddWithQuota(nil, nil)
+}
+
+func (sub *Subcription) AddWithQuota(quota *SubscriptionQuota, clients []SubscriptionClientBinding) error {
 	// 在创建订阅时，如果 sub.Nodes 已经被前端填充并排序，可以将其名称转换为 NodeOrder 字符串
 	if len(sub.Nodes) > 0 {
 		names := make([]string, len(sub.Nodes))
@@ -42,6 +49,17 @@ func (sub *Subcription) Add() error {
 	}
 
 	return DB.Transaction(func(tx *gorm.DB) error {
+		if sub.CreationKey != nil {
+			result := tx.Model(&SubscriptionCreation{}).
+				Where("creation_key = ? AND digest = ? AND cancelled = ? AND finalized = ?", *sub.CreationKey, sub.CreationDigest, false, false).
+				Update("finalized", true)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return ErrSubscriptionCreationUnavailable
+			}
+		}
 		if err := tx.Create(sub).Error; err != nil {
 			return err
 		}
@@ -49,14 +67,28 @@ func (sub *Subcription) Add() error {
 			return err
 		}
 		if len(sub.RelayRoutes) > 0 {
-			return tx.Model(sub).Association("RelayRoutes").Append(sub.RelayRoutes)
+			if err := tx.Model(sub).Association("RelayRoutes").Append(sub.RelayRoutes); err != nil {
+				return err
+			}
+		}
+		if quota != nil {
+			quota.SubscriptionID = sub.ID
+			if err := tx.Create(quota).Error; err != nil {
+				return err
+			}
+			for i := range clients {
+				clients[i].SubscriptionID = sub.ID
+			}
+			if len(clients) > 0 {
+				return tx.Create(&clients).Error
+			}
 		}
 		return nil
 	})
 }
 
 // Update 更新订阅
-func (sub *Subcription) Update(NewName *Subcription) error {
+func (sub *Subcription) Update(NewName *Subcription, clients []SubscriptionClientBinding) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var existingSub Subcription
 		if err := tx.Where("id = ? or name = ?", sub.ID, sub.Name).First(&existingSub).Error; err != nil {
@@ -79,8 +111,23 @@ func (sub *Subcription) Update(NewName *Subcription) error {
 		if err := tx.Model(&existingSub).Association("Nodes").Replace(NewName.Nodes); err != nil {
 			return err
 		}
-		return tx.Model(&existingSub).Association("RelayRoutes").Replace(NewName.RelayRoutes)
+		if err := tx.Model(&existingSub).Association("RelayRoutes").Replace(NewName.RelayRoutes); err != nil {
+			return err
+		}
+		return SavePendingSubscriptionBindings(tx, existingSub.ID, clients)
 	})
+}
+
+func SavePendingSubscriptionBindings(tx *gorm.DB, id int, clients []SubscriptionClientBinding) error {
+	for _, client := range clients {
+		client.SubscriptionID = id
+		client.ProvisionPending = true
+		if err := tx.Where("subscription_id = ? AND source_uuid = ? AND relay_route_id = ?", id, client.SourceUUID, client.RelayRouteID).
+			Attrs(client).FirstOrCreate(&SubscriptionClientBinding{}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Find 查找订阅 (通常用于获取单个订阅的详细信息，包括其关联节点和日志)
@@ -159,4 +206,14 @@ func (sub *Subcription) Del() error {
 	// 但为了确保，你也可以显式删除 SubLogs:
 	// DB.Where("subcription_id = ?", sub.ID).Delete(&SubLogs{})
 	return DB.Delete(sub).Error
+}
+
+// SubscriptionCreation records the immutable request identity before upstream calls.
+var ErrSubscriptionCreationUnavailable = errors.New("subscription creation is no longer pending")
+
+type SubscriptionCreation struct {
+	Cancelled bool   `gorm:"not null;default:false"`
+	Finalized bool   `gorm:"not null;default:false"`
+	Key       string `gorm:"column:creation_key;size:32;primaryKey"`
+	Digest    string `gorm:"size:64;not null"`
 }
