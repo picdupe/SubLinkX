@@ -6,6 +6,7 @@ import {getTemp} from "@/api/subcription/temp"
 import {getNodes} from "@/api/subcription/node"
 import { listRelayRoutes, listRelayServers } from "@/api/relay"
 import request from "@/utils/request"
+import QuotaScheduleFields from './QuotaScheduleFields.vue'
 import QrcodeVue from 'qrcode.vue'
 import { VueDraggable } from 'vue-draggable-plus'
 
@@ -15,6 +16,12 @@ interface QuotaClient {
   rename_state?: string
   rename_attempt: number
   rename_error?: string
+  expiry_write_pending?: boolean
+  expiry_write_attempt?: number
+  enable_write_pending?: boolean
+  enable_write_attempt?: number
+  provision_write_pending?: boolean
+  provision_write_attempt?: number
   email: string
   node_name: string
   route_name: string
@@ -33,11 +40,28 @@ const quotaUnits = [
 ]
 const defaultQuotaUnit = 1024 ** 3
 
+const usageUnits = [...quotaUnits, { label: 'PiB', bytes: 1024 ** 5 }, { label: 'EiB', bytes: 1024 ** 6 }].reverse()
+
+function formatUsage(bytes: number) {
+  const unit = usageUnits.find(unit => bytes >= unit.bytes) ?? quotaUnits[0]
+  const amount = bytes / unit.bytes
+  const displayedAmount = Number(amount.toFixed(unit.bytes === 1 ? 0 : 2))
+  return `${displayedAmount} ${unit.label}`
+}
+
 function quotaBytes(amount: number | undefined, unit: number, minimum: number) {
   const bytes = (amount ?? NaN) * unit
   return Number.isSafeInteger(bytes) && bytes >= minimum ? bytes : undefined
 }
 
+const quotaExpiry = ref<string | null>(null)
+const quotaNextReset = ref(0)
+const quotaExpired = ref(false)
+const quotaCycle = ref<'none' | 'monthly' | 'days'>('none')
+const quotaDays = ref<number>()
+const creationExpiry = ref<string | null>(null)
+const creationCycle = ref<'none' | 'monthly' | 'days'>('none')
+const creationDays = ref<number>()
 const quotaVisible = ref(false)
 const quotaSubscriptionID = ref(0)
 const quotaBusy = ref(false)
@@ -56,6 +80,11 @@ async function loadQuota() {
   const total = data.quota.total_bytes
   quotaUnit.value = total === 0 ? defaultQuotaUnit : [...quotaUnits].reverse().find(unit => total % unit.bytes === 0)?.bytes ?? 1
   quotaAmount.value = total / quotaUnit.value
+  quotaExpiry.value = data.quota.expiry_date || null
+  quotaCycle.value = data.quota.reset_cycle || 'none'
+  quotaDays.value = data.quota.reset_days || undefined
+  quotaNextReset.value = data.quota.next_reset_at || 0
+  quotaExpired.value = data.quota.expired
   quotaExhausted.value = data.quota.exhausted
   quotaRecovering.value = data.quota.recovering
   quotaProvisioning.value = data.quota.provisioning
@@ -80,6 +109,11 @@ async function changeQuota(action: () => Promise<unknown>) {
 function openQuota(id: number) {
   if (quotaBusy.value) return
   quotaSubscriptionID.value = id
+  quotaNextReset.value = 0
+  quotaExpired.value = false
+  quotaExpiry.value = null
+  quotaCycle.value = "none"
+  quotaDays.value = undefined
   quotaAmount.value = 0
   quotaUnit.value = defaultQuotaUnit
   quotaExhausted.value = false
@@ -138,6 +172,39 @@ async function recoverClientRename(uuid: string, attempt: number, action: 'confi
   }
 }
 
+async function recoverClientExpiry(uuid: string, attempt: number) {
+  const path = quotaPath()
+  try {
+    await ElMessageBox.confirm(t('subscriptions.confirmRetryExpiry'), t('subscriptions.quota'), { type: 'warning' })
+  } catch {
+    return
+  }
+  if (path !== quotaPath() || !quotaVisible.value) return
+  await changeQuota(() => request({ url: `${path}/clients/${uuid}/expiry/recover`, method: 'post', data: { attempt } }))
+}
+
+async function recoverClientEnable(uuid: string, attempt: number) {
+  const path = quotaPath()
+  try {
+    await ElMessageBox.confirm(t('subscriptions.confirmRetryEnable'), t('subscriptions.quota'), { type: 'warning' })
+  } catch {
+    return
+  }
+  if (path !== quotaPath() || !quotaVisible.value) return
+  await changeQuota(() => request({ url: `${path}/clients/${uuid}/enable/recover`, method: 'post', data: { attempt } }))
+}
+
+async function recoverClientProvision(uuid: string, attempt: number) {
+  const path = quotaPath()
+  try {
+    await ElMessageBox.confirm(t('subscriptions.confirmRecoverProvision'), t('subscriptions.quota'), { type: 'warning' })
+  } catch {
+    return
+  }
+  if (path !== quotaPath() || !quotaVisible.value) return
+  await changeQuota(() => request({ url: `${path}/clients/${uuid}/provision/recover`, method: 'post', data: { attempt } }))
+}
+
 async function recoverQuotaRestart(batch: number, attempt: number, action: "confirm" | "retry") {
   const path = quotaPath()
   try {
@@ -151,14 +218,24 @@ async function recoverQuotaRestart(batch: number, attempt: number, action: "conf
   }))
 }
 
+function quotaSchedule(expiry: string | null, cycle: string, days: number | undefined) {
+  if (cycle === 'days' && (days === undefined || !Number.isInteger(days) || days < 1 || days > 36500)) {
+    ElMessage.warning(t('subscriptions.invalidResetDays'))
+    return
+  }
+  return { expiry_date: expiry || '', reset_cycle: cycle, reset_days: cycle === 'days' ? days : 0 }
+}
+
 function saveQuota() {
   const total = quotaBytes(quotaAmount.value, quotaUnit.value, 0)
   if (total === undefined) {
     ElMessage.warning(t('subscriptions.invalidQuota'))
     return
   }
+  const schedule = quotaSchedule(quotaExpiry.value, quotaCycle.value, quotaDays.value)
+  if (!schedule) return
   void changeQuota(() => request({
-    url: quotaPath(), method: "put", data: { total_bytes: total },
+    url: quotaPath(), method: "put", data: { total_bytes: total, schedule },
   }))
 }
 
@@ -407,6 +484,8 @@ const addSubs = async ()=>{
     return
   }
   const editorVersion = editRequestVersion
+  const schedule = enableUsage ? quotaSchedule(creationExpiry.value, creationCycle.value, creationDays.value) : undefined
+  if (enableUsage && !schedule) return
   savingSubscription.value = true
   try {
     const config = JSON.stringify({
@@ -424,7 +503,7 @@ const addSubs = async ()=>{
       config: config,
       name: Subname.value.trim(),
       creation_key: creationKey.value,
-      xpanel_usage: enableUsage ? JSON.stringify({ total_bytes: total }) : '',
+      xpanel_usage: enableUsage ? JSON.stringify({ total_bytes: total, schedule }) : '',
       node_ids: JSON.stringify(selectedOutputNodeIDs.value),
       relay_routes: selectedRelayRouteIDs.value.join(',')
     })
@@ -434,7 +513,7 @@ const addSubs = async ()=>{
     ElMessage.success(t('subscriptions.addSuccess'));
   }else{
     await UpdateSub({
-      xpanel_usage: enableUsage ? JSON.stringify({ total_bytes: total }) : '',
+      xpanel_usage: enableUsage ? JSON.stringify({ total_bytes: total, schedule }) : '',
       config: config,
       name: Subname.value.trim(),
       node_ids: JSON.stringify(selectedOutputNodeIDs.value),
@@ -508,6 +587,9 @@ const handleAddSub = async ()=>{
   alreadyManaged.value = false
   usagePending.value = false
   usageStatusLoading.value = false
+  creationExpiry.value = null
+  creationCycle.value = "none"
+  creationDays.value = undefined
   creationQuotaAmount.value = undefined
   creationQuotaUnit.value = defaultQuotaUnit
   Subname.value = ''
@@ -542,6 +624,9 @@ const handleEdit = async (id: number) => {
       usagePending.value = row.usage_pending === true
       usageStatusLoading.value = true
       manageUsage.value = alreadyManaged.value || usagePending.value
+      creationExpiry.value = null
+      creationCycle.value = "none"
+      creationDays.value = undefined
       creationQuotaAmount.value = undefined
       creationQuotaUnit.value = defaultQuotaUnit
       if (config.udp)  {
@@ -729,13 +814,15 @@ const clientradio = ref('1')
 <template>
   <el-dialog v-model="quotaVisible" :title="t('subscriptions.quota')" width="min(840px, 94vw)">
     <el-form label-position="top" :disabled="quotaBusy">
-      <el-form-item :label="t('subscriptions.totalQuotaBytes')">
-        <el-input-number v-model="quotaAmount" :min="0" :max="Math.floor(Number.MAX_SAFE_INTEGER / quotaUnit)" :precision="0" />
-        <el-select v-model="quotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
-          <el-option v-for="unit in quotaUnits" :key="unit.bytes" :label="unit.label" :value="unit.bytes" />
-        </el-select>
-        <el-button type="primary" @click="saveQuota">{{ t('common.confirm') }}</el-button>
-      </el-form-item>
+      <div class="quota-settings-row">
+        <el-form-item :label="t('subscriptions.totalQuotaBytes')">
+          <el-input-number v-model="quotaAmount" :min="0" :max="Math.floor(Number.MAX_SAFE_INTEGER / quotaUnit)" :precision="0" />
+          <el-select v-model="quotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
+            <el-option v-for="unit in quotaUnits" :key="unit.bytes" :label="unit.label" :value="unit.bytes" />
+          </el-select>
+        </el-form-item>
+        <QuotaScheduleFields v-model:expiry="quotaExpiry" v-model:cycle="quotaCycle" v-model:days="quotaDays" />
+      </div>
       <el-alert v-if="quotaProvisioning" :title="t('subscriptions.xPanelProvisioning')" type="info" :closable="false" />
       <div v-for="batch in quotaRestarts" :key="batch.id">
         <el-alert :title="t(batch.state === 'sending' ? 'subscriptions.xrayRestartUnconfirmed' : 'subscriptions.xrayRestartPending')" :description="batch.panel_url" type="warning" :closable="false" />
@@ -744,7 +831,9 @@ const clientradio = ref('1')
           <el-button type="warning" @click="recoverQuotaRestart(batch.id, batch.attempt, 'retry')">{{ t('subscriptions.retryXrayRestart') }}</el-button>
         </template>
       </div>
-      <el-alert v-if="quotaRecovering" :title="t('subscriptions.quotaRecovering')" type="info" :closable="false" />
+      <p v-if="quotaNextReset">{{ t('subscriptions.nextReset', { date: new Date(quotaNextReset * 1000).toISOString().slice(0, 16).replace('T', ' ') }) }}</p>
+      <el-alert v-if="quotaExpired" :title="t('subscriptions.subscriptionExpired')" type="warning" :closable="false" />
+      <el-alert v-else-if="quotaRecovering" :title="t('subscriptions.quotaRecovering')" type="info" :closable="false" />
       <el-alert v-else-if="quotaExhausted" :title="t(quotaTrafficUnavailable ? 'subscriptions.quotaTrafficUnavailable' : 'subscriptions.quotaExhausted')"  type="warning" :closable="false" />
       <el-table :data="quotaClients" row-key="uuid">
         <el-table-column :label="t('subscriptions.client')" min-width="230">
@@ -752,6 +841,18 @@ const clientradio = ref('1')
             <template v-if="row.source_uuid">
               <div>{{ row.node_name || row.source_uuid }} · {{ row.relay_route_id ? `Relay (${row.route_name || ('#' + row.relay_route_id)})` : 'Direct' }}</div>
               <div class="quota-client-identifier">{{ row.email }}</div>
+              <div v-if="row.expiry_write_pending">
+                <div>{{ t('subscriptions.expiryWritePending') }}</div>
+                <el-button link type="warning" @click="recoverClientExpiry(row.uuid, row.expiry_write_attempt)">{{ t('subscriptions.retryExpiryWrite') }}</el-button>
+              </div>
+              <div v-if="row.enable_write_pending">
+                <div>{{ t('subscriptions.enableWritePending') }}</div>
+                <el-button link type="warning" @click="recoverClientEnable(row.uuid, row.enable_write_attempt)">{{ t('subscriptions.recoverEnableWrite') }}</el-button>
+              </div>
+              <div v-if="row.provision_write_pending">
+                <div>{{ t('subscriptions.provisionWritePending') }}</div>
+                <el-button link type="warning" @click="recoverClientProvision(row.uuid, row.provision_write_attempt)">{{ t('subscriptions.recoverProvisionWrite') }}</el-button>
+              </div>
               <div v-if="row.rename_target" class="quota-client-rename">
                 <div>{{ t('subscriptions.renameTarget', { target: row.rename_target }) }}</div>
                 <div v-if="row.rename_error">{{ row.rename_error }}</div>
@@ -762,13 +863,14 @@ const clientradio = ref('1')
             <template v-else>{{ row.email }}</template>
           </template>
         </el-table-column>
-        <el-table-column :label="t('subscriptions.usedBytes')" min-width="130">
-          <template #default="{ row }">{{ row.upload + row.download }}</template>
+        <el-table-column :label="t('subscriptions.usedTraffic')" min-width="130">
+          <template #default="{ row }">{{ formatUsage(row.upload + row.download) }}</template>
         </el-table-column>
       </el-table>
     </el-form>
     <template #footer>
       <el-button :disabled="quotaBusy" @click="refreshQuota">{{ t('subscriptions.refreshUsage') }}</el-button>
+      <el-button type="primary" :disabled="quotaBusy" @click="saveQuota">{{ t('common.confirm') }}</el-button>
     </template>
   </el-dialog>
   <div class="management-page">
@@ -841,12 +943,15 @@ const clientradio = ref('1')
     <el-switch v-model="manageUsage" :disabled="alreadyManaged || usagePending || usageStatusLoading || (!manageUsage && !canManageUsage)" :active-text="t('subscriptions.manageUsage')" />
     <el-alert v-if="usagePending" :title="t('subscriptions.xPanelProvisioning')" type="info" :closable="false" />
     <el-form v-if="manageUsage && !alreadyManaged && !usagePending" label-position="top">
-      <el-form-item :label="t('subscriptions.managedTotalBytes')">
-        <el-input-number v-model="creationQuotaAmount" :min="1" :max="Math.floor(Number.MAX_SAFE_INTEGER / creationQuotaUnit)" :precision="0" />
-        <el-select v-model="creationQuotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
-          <el-option v-for="unit in quotaUnits" :key="unit.bytes" :label="unit.label" :value="unit.bytes" />
-        </el-select>
-      </el-form-item>
+      <div class="quota-settings-row">
+        <el-form-item :label="t('subscriptions.managedTotalBytes')">
+          <el-input-number v-model="creationQuotaAmount" :min="1" :max="Math.floor(Number.MAX_SAFE_INTEGER / creationQuotaUnit)" :precision="0" />
+          <el-select v-model="creationQuotaUnit" style="width: 100px" :aria-label="t('subscriptions.quotaUnit')">
+            <el-option v-for="unit in quotaUnits" :key="unit.bytes" :label="unit.label" :value="unit.bytes" />
+          </el-select>
+        </el-form-item>
+        <QuotaScheduleFields v-model:expiry="creationExpiry" v-model:cycle="creationCycle" v-model:days="creationDays" />
+      </div>
     </el-form>
   </div>
   
@@ -1005,6 +1110,17 @@ const clientradio = ref('1')
 </template>
 
 <style scoped>
+.quota-settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  column-gap: 16px;
+}
+
+.quota-settings-row :deep(.el-input-number) {
+  width: 140px;
+}
+
 .subscription-link-text {
   display: block;
   min-width: 0;

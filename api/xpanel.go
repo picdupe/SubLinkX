@@ -24,6 +24,8 @@ import (
 
 	"sublink/models"
 	"sublink/utils"
+
+	"gorm.io/gorm"
 )
 
 type xPanelCredentials struct {
@@ -33,11 +35,42 @@ type xPanelCredentials struct {
 }
 
 type xPanelSession struct {
-	mu  sync.Mutex
+	mu  panelContextMutex
 	jar *cookiejar.Jar
 }
 
+// Waiting for another panel request must respect the caller's deadline.
+type panelContextMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *panelContextMutex) lock(ctx context.Context) (func(), error) {
+	m.once.Do(func() { m.ch = make(chan struct{}, 1) })
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case m.ch <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-m.ch
+			return nil, err
+		}
+		return func() { <-m.ch }, nil
+	}
+}
+
+var errXPanelWritePrevented = errors.New("X-Panel client update is no longer allowed")
+
 var xPanelSessions sync.Map
+var xPanelMutationLocks [256]panelContextMutex
+
+// Serialize writes to the same panel even when its credentials differ.
+func lockXPanelMutation(ctx context.Context, panel string) (func(), error) {
+	key := sha256.Sum256([]byte(strings.TrimRight(panel, "/")))
+	lock := &xPanelMutationLocks[key[0]]
+	return lock.lock(ctx)
+}
+
 var doXPanelRequest = utils.DoPublicPanelRequest
 var errXPanelClientMissing = errors.New("bound client not found in X-Panel inbound")
 var errXPanelSession = errors.New("X-Panel login session expired")
@@ -133,6 +166,17 @@ func xPanelRequest(ctx context.Context, binding models.SubscriptionClientBinding
 }
 
 func xPanelRequestWithSession(ctx context.Context, binding models.SubscriptionClientBinding, method, path string, payload, result any, reauthenticate bool) error {
+	return xPanelRequestChecked(ctx, binding, method, path, payload, result, reauthenticate, nil)
+}
+
+func xPanelRequestChecked(ctx context.Context, binding models.SubscriptionClientBinding, method, path string, payload, result any, reauthenticate bool, allowed func() bool) error {
+	if method != http.MethodGet && method != http.MethodHead {
+		unlock, err := lockXPanelMutation(ctx, binding.PanelURL)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	plaintext, err := decryptSubscriptionToken(binding.Token)
 	if err != nil {
 		return errors.New("cannot decrypt X-Panel credentials")
@@ -141,10 +185,19 @@ func xPanelRequestWithSession(ctx context.Context, binding models.SubscriptionCl
 	jar, _ := cookiejar.New(nil)
 	value, _ := xPanelSessions.LoadOrStore(key, &xPanelSession{jar: jar})
 	session := value.(*xPanelSession)
-	session.mu.Lock()
-	defer session.mu.Unlock()
+	unlock, err := session.mu.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
-	err = session.call(ctx, binding.PanelURL, method, path, payload, result)
+	call := func() error {
+		if allowed != nil && !allowed() {
+			return errXPanelWritePrevented
+		}
+		return session.call(ctx, binding.PanelURL, method, path, payload, result)
+	}
+	err = call()
 	if !reauthenticate || !errors.Is(err, errXPanelSession) {
 		return err
 	}
@@ -155,7 +208,7 @@ func xPanelRequestWithSession(ctx context.Context, binding models.SubscriptionCl
 	if err := session.login(ctx, binding.PanelURL, credentials); err != nil {
 		return err
 	}
-	return session.call(ctx, binding.PanelURL, method, path, payload, result)
+	return call()
 }
 
 func (session *xPanelSession) login(ctx context.Context, panelURL string, credentials xPanelCredentials) error {
@@ -238,7 +291,7 @@ func xPanelReadTraffic(ctx context.Context, binding models.SubscriptionClientBin
 	if json.Unmarshal(client["enable"], &enabled) == nil && !enabled {
 		traffic.Enabled = &enabled
 	}
-	if traffic.Up < 0 || traffic.Down < 0 || traffic.Total < 0 {
+	if traffic.Up < 0 || traffic.Down < 0 || traffic.Total < 0 || traffic.AllTime < 0 {
 		return panelTraffic{}, errors.New("invalid X-Panel traffic values")
 	}
 	return traffic, nil
@@ -249,14 +302,18 @@ type xPanelTrafficRecord struct {
 	ID        int    `json:"id"`
 	Email     string `json:"email"`
 	InboundID int    `json:"inboundId"`
-	AllTime   int64  `json:"allTime"`
 }
 
 func xPanelTrafficRecordByEmail(ctx context.Context, binding models.SubscriptionClientBinding, email string) (xPanelTrafficRecord, error) {
 	var result xPanelTrafficRecord
-	if err := xPanelRequest(ctx, binding, http.MethodGet, xPanelInbounds+"/getClientTraffics/"+url.PathEscape(email), nil, &result); err != nil {
+	var raw json.RawMessage
+	if err := xPanelRequest(ctx, binding, http.MethodGet, xPanelInbounds+"/getClientTraffics/"+url.PathEscape(email), nil, &raw); err != nil {
 		return result, fmt.Errorf("read X-Panel client traffic: %w", err)
 	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return result, fmt.Errorf("decode X-Panel client traffic: %w", err)
+	}
+	result.AllTimePresent = hasPanelAllTime(raw)
 	if result.Email != email || result.InboundID != binding.InboundID {
 		return result, errors.New("X-Panel traffic record does not match the bound client")
 	}
@@ -267,36 +324,38 @@ func xPanelTrafficRecordByEmail(ctx context.Context, binding models.Subscription
 	return result, nil
 }
 
-func xPanelSaveClient(ctx context.Context, binding models.SubscriptionClientBinding, action string, client map[string]json.RawMessage) error {
-	return xPanelSaveClientWithSession(ctx, binding, action, client, true)
-}
-
-func xPanelSaveClientWithSession(ctx context.Context, binding models.SubscriptionClientBinding, action string, client map[string]json.RawMessage, reauthenticate bool) error {
+func xPanelSaveClientChecked(ctx context.Context, binding models.SubscriptionClientBinding, action string, client map[string]json.RawMessage, reauthenticate bool, allowed func() bool) error {
+	// Every full-client write can enable an Xray user, including a rename or
+	// expiry update. Validate the current persisted deadline at dispatch, under
+	// the same panel lock used for the write. Never send a stale enabled payload.
+	guard := func() bool {
+		var enabled bool
+		if json.Unmarshal(client["enable"], &enabled) != nil {
+			return false
+		}
+		if enabled {
+			var quota models.SubscriptionQuota
+			err := models.DB.First(&quota, "subscription_id = ?", binding.SubscriptionID).Error
+			if err != nil && !(errors.Is(err, gorm.ErrRecordNotFound) && binding.SubscriptionID == 0) {
+				return false
+			}
+			if quotaExpired(quota, time.Now()) {
+				return false
+			}
+			if quota.ExpiryDate != "" || quota.PanelExpiryManaged {
+				var expiry int64
+				if json.Unmarshal(client["expiryTime"], &expiry) != nil || expiry != panelExpiryMillis(quota.ExpiryDate) {
+					return false
+				}
+			}
+		}
+		return allowed == nil || allowed()
+	}
 	settings, err := json.Marshal(map[string]any{"clients": []map[string]json.RawMessage{client}})
 	if err != nil {
 		return err
 	}
-	return xPanelRequestWithSession(ctx, binding, http.MethodPost, xPanelInbounds+action, map[string]any{"id": binding.InboundID, "settings": string(settings)}, nil, reauthenticate)
-}
-
-func xPanelUpdateClient(ctx context.Context, binding models.SubscriptionClientBinding, payload any) error {
-	client, err := xPanelGetClient(ctx, binding)
-	if err != nil {
-		return err
-	}
-	switch changes := payload.(type) {
-	case map[string]bool:
-		if enabled, ok := changes["enable"]; ok {
-			client["enable"], _ = json.Marshal(enabled)
-		}
-	case map[string]int64:
-		if total, ok := changes["totalGB"]; ok {
-			client["totalGB"], _ = json.Marshal(total)
-		}
-	default:
-		return errors.New("unsupported X-Panel client update")
-	}
-	return xPanelSaveClient(ctx, binding, "/updateClient/"+url.PathEscape(binding.UUID), client)
+	return xPanelRequestChecked(ctx, binding, http.MethodPost, xPanelInbounds+action, map[string]any{"id": binding.InboundID, "settings": string(settings)}, nil, reauthenticate, guard)
 }
 
 func xPanelClientDisabled(ctx context.Context, binding models.SubscriptionClientBinding) (bool, error) {
@@ -311,8 +370,8 @@ func xPanelClientDisabled(ctx context.Context, binding models.SubscriptionClient
 	return !*enabled, nil
 }
 
-func xPanelRestartXray(ctx context.Context, binding models.SubscriptionClientBinding) error {
-	return xPanelRequest(ctx, binding, http.MethodPost, "/panel/api/server/restartXrayService", nil, nil)
+func xPanelRestartXray(ctx context.Context, binding models.SubscriptionClientBinding, allowed func() bool) error {
+	return xPanelRequestChecked(ctx, binding, http.MethodPost, "/panel/api/server/restartXrayService", nil, nil, false, allowed)
 }
 
 func confirmXPanelXrayRunning(ctx context.Context, binding models.SubscriptionClientBinding) error {

@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,17 +38,19 @@ func lockSubscriptionQuota(id int) func() {
 var clientUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type panelTraffic struct {
-	Enabled *bool  `json:"enable"`
-	UUID    string `json:"uuid"`
-	Up      int64  `json:"up"`
-	Down    int64  `json:"down"`
-	Total   int64  `json:"total"`
-	Expiry  int64  `json:"expiryTime"`
+	AllTimePresent bool   `json:"-"`
+	Enabled        *bool  `json:"enable"`
+	UUID           string `json:"uuid"`
+	Up             int64  `json:"up"`
+	Down           int64  `json:"down"`
+	AllTime        int64  `json:"allTime"`
+	Total          int64  `json:"total"`
+	Expiry         int64  `json:"expiryTime"`
 }
 
 func panelRequest(ctx context.Context, binding models.SubscriptionClientBinding, method, action string, payload any, result any) error {
 	if binding.InboundID > 0 {
-		return xPanelUpdateClient(ctx, binding, payload)
+		return errors.New("X-Panel changes require a tracked client update")
 	}
 	token, err := decryptSubscriptionToken(binding.Token)
 	if err != nil {
@@ -93,7 +96,12 @@ func readPanelTraffic(ctx context.Context, binding models.SubscriptionClientBind
 		return xPanelReadTraffic(ctx, binding)
 	}
 	var traffic panelTraffic
-	err := panelRequest(ctx, binding, http.MethodGet, "traffic", nil, &traffic)
+	var raw json.RawMessage
+	err := panelRequest(ctx, binding, http.MethodGet, "traffic", nil, &raw)
+	if err == nil {
+		err = json.Unmarshal(raw, &traffic)
+		traffic.AllTimePresent = hasPanelAllTime(raw)
+	}
 	if err == nil && (!strings.EqualFold(traffic.UUID, binding.UUID) || traffic.Up < 0 || traffic.Down < 0 || traffic.Total < 0) {
 		err = errors.New("3X-UI traffic does not match the bound UUID")
 	}
@@ -120,6 +128,10 @@ func refreshSubscriptionQuota(ctx context.Context, id int) error {
 }
 
 func refreshQuotaUsage(ctx context.Context, id int, manual bool) error {
+	return refreshQuotaUsageWithClock(ctx, id, manual, time.Now)
+}
+
+func refreshQuotaUsageWithClock(ctx context.Context, id int, manual bool, now func() time.Time) error {
 	var quota models.SubscriptionQuota
 	err := models.DB.First(&quota, "subscription_id = ?", id).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -128,16 +140,64 @@ func refreshQuotaUsage(ctx context.Context, id int, manual bool) error {
 	if err != nil {
 		return err
 	}
+	if err := normalizeMonthlyReset(models.DB, &quota); err != nil {
+		return err
+	}
 	var clients []models.SubscriptionClientBinding
 	if err := models.DB.Where("subscription_id = ?", id).Find(&clients).Error; err != nil {
 		return err
 	}
-	if quota.Provisioning {
+	if quota.Provisioning && !quotaExpired(quota, now()) {
 		return provisionXPanelClients(ctx, quota, clients)
 	}
-	recovering := quota.Exhausted && quota.TrafficUnavailable
-	if quota.Exhausted && !recovering && !manual {
+	// Persist the previous cycle's baseline before any remote reads can fail
+	// or advance the saved traffic counters. Expiry still takes precedence.
+	if err := resetQuotaCycle(models.DB, &quota, clients, now()); err != nil {
+		if quotaExpired(quota, now()) {
+			return errors.Join(err, expireQuotaClients(ctx, quota, clients))
+		}
+		return err
+	}
+	// Disable first when the deadline has passed. An unavailable expiry or
+	// traffic endpoint must not delay disabling the remaining clients.
+	var expiryDisableErr error
+	alreadyExpired := quotaExpired(quota, now())
+	if alreadyExpired {
+		expiryDisableErr = expireQuotaClients(ctx, quota, clients)
+		// A failed disable on one panel must not prevent collecting the
+		// final counters or syncing expiry for clients on other panels.
+		return errors.Join(expiryDisableErr, maintainExpiredQuotaClients(ctx, &quota, clients, now))
+	}
+	if !alreadyExpired && quota.Exhausted && !quota.Recovering && !quota.TrafficUnavailable &&
+		!manual && quota.DisableCursor != "" {
 		return disableQuotaClients(ctx, clients)
+	}
+	var expirySyncErr error
+	if quota.PanelExpiryManaged || quota.ExpiryDate != "" {
+		expirySyncErr = syncQuotaClientExpiries(ctx, &quota, clients, now)
+	}
+	if quotaExpired(quota, now()) {
+		if !alreadyExpired {
+			expiryDisableErr = expireQuotaClients(ctx, quota, clients)
+		}
+		return errors.Join(expiryDisableErr, expirySyncErr, maintainExpiredQuotaClients(ctx, &quota, clients, now))
+	}
+	// An unavailable expiry endpoint must not prevent accounting for other
+	// clients or enforcing a confirmed quota. It must still block recovery.
+	if quota.ExpiryBlocked && expirySyncErr == nil {
+		if err := models.DB.Model(&quota).Updates(map[string]any{
+			"expiry_blocked": false, "recovering": true,
+		}).Error; err != nil {
+			return err
+		}
+		quota.Recovering = true
+	}
+	if err := resetQuotaCycle(models.DB, &quota, clients, now()); err != nil {
+		return err
+	}
+	recovering := quota.Exhausted && (quota.TrafficUnavailable || quota.Recovering)
+	if quota.Exhausted && !recovering && !manual {
+		return errors.Join(expirySyncErr, disableQuotaClients(ctx, clients))
 	}
 	var refreshErr error
 	for i := range clients {
@@ -145,8 +205,18 @@ func refreshQuotaUsage(ctx context.Context, id int, manual bool) error {
 		if client.ProvisionPending {
 			continue
 		}
-		traffic, err := refreshBoundClientTraffic(ctx, client)
+		traffic, err := refreshBoundClientTraffic(ctx, client, now)
+		if resetErr := resetQuotaCycle(models.DB, &quota, clients, now()); resetErr != nil {
+			if quotaExpired(quota, now()) {
+				return errors.Join(resetErr, expireQuotaClients(ctx, quota, clients))
+			}
+			return resetErr
+		}
+		recovering = quota.Exhausted && (quota.TrafficUnavailable || quota.Recovering)
 		if err != nil {
+			if quotaExpired(quota, now()) {
+				return errors.Join(err, expireQuotaClients(ctx, quota, clients))
+			}
 			refreshErr = errors.Join(refreshErr, fmt.Errorf("client %s: %w", client.UUID, err))
 			if quota.TotalBytes > 0 {
 				client.TrafficFailures++
@@ -157,27 +227,30 @@ func refreshQuotaUsage(ctx context.Context, id int, manual bool) error {
 			continue
 		}
 		client.TrafficFailures = 0
-		client.Upload, client.Download = traffic.Up, traffic.Down
-		client.Total, client.Expiry = traffic.Total, traffic.Expiry
-		if err := models.DB.Model(client).Select("Upload", "Download", "Total", "Expiry", "TrafficFailures").Updates(client).Error; err != nil {
+		applyPanelTraffic(client, traffic)
+		if err := models.DB.Model(client).Select(panelTrafficColumns).Updates(client).Error; err != nil {
 			return err
 		}
+		if quotaExpired(quota, now()) {
+			return expireQuotaClients(ctx, quota, clients)
+		}
 	}
-	if refreshErr != nil && (!quota.Exhausted || recovering) {
-		return refreshErr
-	}
-	var usage int64
-	for _, client := range clients {
-		usage = saturatedAdd(usage, weightedTraffic(saturatedAdd(client.Upload, client.Download), client.TrafficMultiplier))
-	}
+	up, down := quotaTraffic(clients)
+	usage := saturatedAdd(max(0, up-quota.CycleUpload), max(0, down-quota.CycleDownload))
 	if quota.TotalBytes > 0 && usage >= quota.TotalBytes {
 		if err := models.DB.Model(&quota).Updates(map[string]any{"exhausted": true, "recovering": false, "traffic_unavailable": false}).Error; err != nil {
 			return err
 		}
-		return errors.Join(refreshErr, disableQuotaClients(ctx, clients))
+		return errors.Join(expirySyncErr, refreshErr, disableQuotaClients(ctx, clients))
+	}
+	if expirySyncErr != nil {
+		return errors.Join(expirySyncErr, refreshErr)
+	}
+	if refreshErr != nil && (!quota.Exhausted || recovering) {
+		return refreshErr
 	}
 	if recovering {
-		return restoreQuotaClients(ctx, quota, clients)
+		return restoreQuotaClients(ctx, quota, clients, now)
 	}
 	if quota.Exhausted {
 		return errors.Join(refreshErr, disableQuotaClients(ctx, clients))
@@ -185,12 +258,175 @@ func refreshQuotaUsage(ctx context.Context, id int, manual bool) error {
 	return errors.Join(renameLegacyXPanelClients(ctx, id, clients), reconcileSubscriptionRelayBindings(ctx, id))
 }
 
-func restoreQuotaClients(ctx context.Context, quota models.SubscriptionQuota, clients []models.SubscriptionClientBinding) error {
+var errExpirySyncPending = errors.New("X-Panel expiry synchronization is continuing in the background")
+
+func syncQuotaClientExpiries(ctx context.Context, quota *models.SubscriptionQuota, clients []models.SubscriptionClientBinding, now func() time.Time) error {
+	if len(clients) == 0 {
+		return nil
+	}
+	ordered := append([]models.SubscriptionClientBinding(nil), clients...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].UUID < ordered[j].UUID })
+	// Changing the date or the set of clients invalidates an unfinished pass.
+	type identity struct {
+		UUID, Panel string
+		Inbound     int
+	}
+	identities := make([]identity, 0, len(ordered))
+	for _, client := range ordered {
+		identities = append(identities, identity{client.UUID, client.PanelURL, client.InboundID})
+	}
+	encoded, _ := json.Marshal(struct {
+		Date    string
+		Clients []identity
+	}{quota.ExpiryDate, identities})
+	key := fmt.Sprintf("%x", sha256.Sum256(encoded))
+	if quota.ExpirySyncKey != key {
+		quota.ExpirySyncKey, quota.ExpirySyncCursor, quota.ExpirySyncError = key, "", ""
+		quota.ExpirySyncPassFailed = false
+	}
+	start := sort.Search(len(ordered), func(i int) bool { return ordered[i].UUID > quota.ExpirySyncCursor })
+	if start == len(ordered) {
+		start = 0
+		quota.ExpirySyncPassFailed, quota.ExpirySyncError = false, ""
+	}
+	end := min(start+quotaDisableBatchSize, len(ordered))
+	var result error
+	for _, client := range ordered[start:end] {
+		if quotaExpired(*quota, now()) || ctx.Err() != nil {
+			result = errors.Join(result, ctx.Err(), errExpirySyncPending)
+			break
+		}
+		clientCtx, cancel := context.WithTimeout(ctx, quotaDisableClientTimeout)
+		err := syncPanelClientExpiry(clientCtx, client, panelExpiryMillis(quota.ExpiryDate))
+		cancel()
+		if err != nil {
+			quota.ExpirySyncPassFailed = true
+			quota.ExpirySyncError = fmt.Sprintf("client %s expiry: %v", client.UUID, err)
+			result = errors.Join(result, errors.New(quota.ExpirySyncError))
+		}
+		quota.ExpirySyncCursor = client.UUID
+	}
+	complete := quota.ExpirySyncCursor == ordered[len(ordered)-1].UUID
+	if complete {
+		if quota.ExpirySyncPassFailed && result == nil {
+			result = errors.New(quota.ExpirySyncError)
+		}
+		quota.ExpirySyncCursor = ""
+		quota.ExpirySyncPassFailed, quota.ExpirySyncError = false, ""
+	} else {
+		result = errors.Join(result, errExpirySyncPending)
+	}
+	if err := models.DB.Model(&models.SubscriptionQuota{}).Where("subscription_id = ?", quota.SubscriptionID).
+		Updates(map[string]any{"expiry_sync_key": quota.ExpirySyncKey, "expiry_sync_cursor": quota.ExpirySyncCursor,
+			"expiry_sync_pass_failed": quota.ExpirySyncPassFailed, "expiry_sync_error": quota.ExpirySyncError}).Error; err != nil {
+		return errors.Join(result, err)
+	}
+	return result
+}
+
+// Keep final counters and panel expiry in sync in bounded batches. The
+// cursor is durable so a slow client cannot starve the rest after a restart.
+func maintainExpiredQuotaClients(ctx context.Context, quota *models.SubscriptionQuota, clients []models.SubscriptionClientBinding, now func() time.Time) error {
+	if len(clients) == 0 {
+		return nil
+	}
+	ordered := append([]models.SubscriptionClientBinding(nil), clients...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].UUID < ordered[j].UUID })
+	start := sort.Search(len(ordered), func(i int) bool { return ordered[i].UUID > quota.ExpiryMaintenanceCursor })
+	if start == len(ordered) {
+		start = 0
+	}
+	end := min(start+quotaDisableBatchSize, len(ordered))
+	var result error
+	for _, client := range ordered[start:end] {
+		clientCtx, cancel := context.WithTimeout(ctx, quotaDisableClientTimeout)
+		if quota.PanelExpiryManaged || quota.ExpiryDate != "" {
+			result = errors.Join(result, syncPanelClientExpiry(clientCtx, client, panelExpiryMillis(quota.ExpiryDate)))
+		}
+		result = errors.Join(result, collectExpiredQuotaTraffic(clientCtx, quota, []models.SubscriptionClientBinding{client}, now))
+		cancel()
+		quota.ExpiryMaintenanceCursor = client.UUID
+	}
+	if end == len(ordered) {
+		quota.ExpiryMaintenanceCursor = ""
+	} else {
+		result = errors.Join(result, errQuotaDisablePending)
+	}
+	if err := models.DB.Model(&models.SubscriptionQuota{}).Where("subscription_id = ?", quota.SubscriptionID).
+		Update("expiry_maintenance_cursor", quota.ExpiryMaintenanceCursor).Error; err != nil {
+		return errors.Join(result, err)
+	}
+	return result
+}
+
+func collectExpiredQuotaTraffic(ctx context.Context, quota *models.SubscriptionQuota, clients []models.SubscriptionClientBinding, now func() time.Time) error {
+	var result error
+	for i := range clients {
+		client := &clients[i]
+		if client.ProvisionPending {
+			continue
+		}
+		if client.RenameState == renameSent {
+			if err := completeXPanelClientRenameWithClock(ctx, client, now); err != nil {
+				result = errors.Join(result, err)
+				continue
+			}
+		}
+		traffic, err := readPanelTraffic(ctx, *client)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("client %s: %w", client.UUID, err))
+			continue
+		}
+		// Roll over using the previous sample before persisting a new one.
+		at := now()
+		if quota.NextResetAt > 0 && at.Unix() >= quota.NextResetAt {
+			var allClients []models.SubscriptionClientBinding
+			if err := models.DB.Where("subscription_id = ?", quota.SubscriptionID).Find(&allClients).Error; err != nil {
+				return errors.Join(result, err)
+			}
+			if err := resetQuotaCycle(models.DB, quota, allClients, at); err != nil {
+				return errors.Join(result, err)
+			}
+		}
+		applyPanelTraffic(client, traffic)
+		if err := models.DB.Model(client).Select(panelTrafficColumns).Updates(client).Error; err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+func expireQuotaClients(ctx context.Context, quota models.SubscriptionQuota, clients []models.SubscriptionClientBinding) error {
+	if !quota.ExpiryBlocked || !quota.Exhausted || quota.Recovering {
+		if err := models.DB.Model(&quota).Updates(map[string]any{
+			"expiry_blocked": true, "exhausted": true, "recovering": false,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return disableQuotaClients(ctx, clients)
+}
+
+func restoreQuotaClients(ctx context.Context, quota models.SubscriptionQuota, clients []models.SubscriptionClientBinding, now func() time.Time) error {
+	if quotaExpired(quota, now()) {
+		return expireQuotaClients(ctx, quota, clients)
+	}
 	if err := models.DB.Model(&quota).Update("recovering", true).Error; err != nil {
 		return err
 	}
 	var pending bool
 	for _, client := range clients {
+		if quotaExpired(quota, now()) {
+			return expireQuotaClients(ctx, quota, clients)
+		}
+		if client.InboundID > 0 {
+			if err := resolveXPanelProvisionWrite(ctx, &client); err != nil {
+				return err
+			}
+			if err := resolveXPanelEnableWrite(ctx, &client); err != nil {
+				return err
+			}
+		}
 		if client.RestartPending || client.RestartBatchID != 0 {
 			pending = true
 			continue
@@ -201,6 +437,9 @@ func restoreQuotaClients(ctx context.Context, quota models.SubscriptionQuota, cl
 				return err
 			}
 			if disabled {
+				if quotaExpired(quota, now()) {
+					return expireQuotaClients(ctx, quota, clients)
+				}
 				if err := panelRequest(ctx, client, http.MethodPost, "update", map[string]bool{"enable": true}, nil); err != nil {
 					return err
 				}
@@ -229,11 +468,19 @@ func restoreQuotaClients(ctx context.Context, quota models.SubscriptionQuota, cl
 				return err
 			}
 			client.Blocked = true
-			writeErr := xPanelUpdateClient(ctx, client, map[string]bool{"enable": true})
+			writeErr := setXPanelClientEnabled(ctx, client, true, func() bool {
+				return !quotaExpired(quota, now())
+			})
+			if quotaExpired(quota, now()) {
+				return expireQuotaClients(ctx, quota, clients)
+			}
 			disabled, err = xPanelClientDisabled(ctx, client)
 			if err != nil || disabled {
 				return errors.Join(writeErr, err, errors.New("X-Panel did not confirm client enable"))
 			}
+		}
+		if quotaExpired(quota, now()) {
+			return expireQuotaClients(ctx, quota, clients)
 		}
 		if client.Blocked || client.RuntimeBlocked {
 			if err := models.DB.Model(&client).Update("restart_pending", true).Error; err != nil {
@@ -241,6 +488,9 @@ func restoreQuotaClients(ctx context.Context, quota models.SubscriptionQuota, cl
 			}
 			pending = true
 		}
+	}
+	if quotaExpired(quota, now()) {
+		return expireQuotaClients(ctx, quota, clients)
 	}
 	if pending {
 		return nil
@@ -265,7 +515,59 @@ func SubscriptionQuotaRefresh(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"code": "00000"})
 }
 
+var errQuotaDisablePending = errors.New("client disable is continuing in the background")
+
+const quotaDisableBatchSize = 2
+const quotaDisableClientTimeout = 10 * time.Second
+
 func disableQuotaClients(ctx context.Context, clients []models.SubscriptionClientBinding) error {
+	if len(clients) == 0 {
+		return nil
+	}
+	id := clients[0].SubscriptionID
+	var quota models.SubscriptionQuota
+	if err := models.DB.First(&quota, "subscription_id = ?", id).Error; err != nil {
+		return err
+	}
+	// Stable ordering and a persisted cursor prevent an unavailable panel
+	// near the start of the list from starving the remaining clients.
+	ordered := append([]models.SubscriptionClientBinding(nil), clients...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].UUID < ordered[j].UUID })
+	start := sort.Search(len(ordered), func(i int) bool { return ordered[i].UUID > quota.DisableCursor })
+	if start == len(ordered) {
+		start = 0
+		quota.DisablePassFailed = false
+	}
+	var result error
+	end := min(start+quotaDisableBatchSize, len(ordered))
+	for _, client := range ordered[start:end] {
+		// A cancelled refresh must not cancel a confirmed disable.
+		disableCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quotaDisableClientTimeout)
+		err := disableQuotaClientBatch(disableCtx, []models.SubscriptionClientBinding{client})
+		cancel()
+		result = errors.Join(result, err)
+		quota.DisablePassFailed = quota.DisablePassFailed || err != nil
+		quota.DisableCursor = client.UUID
+		if err := models.DB.Model(&models.SubscriptionQuota{}).Where("subscription_id = ?", id).
+			Updates(map[string]any{"disable_cursor": quota.DisableCursor, "disable_pass_failed": quota.DisablePassFailed}).Error; err != nil {
+			return errors.Join(result, err)
+		}
+	}
+	if end < len(ordered) {
+		return errors.Join(result, errQuotaDisablePending)
+	}
+	failed := quota.DisablePassFailed
+	if err := models.DB.Model(&models.SubscriptionQuota{}).Where("subscription_id = ?", id).
+		Updates(map[string]any{"disable_cursor": "", "disable_pass_failed": false}).Error; err != nil {
+		return errors.Join(result, err)
+	}
+	if failed {
+		return errors.Join(result, errQuotaDisablePending)
+	}
+	return result
+}
+
+func disableQuotaClientBatch(ctx context.Context, clients []models.SubscriptionClientBinding) error {
 	var result error
 	for _, client := range clients {
 		if client.InboundID == 0 {
@@ -283,9 +585,16 @@ func disableQuotaClients(ctx context.Context, clients []models.SubscriptionClien
 			result = errors.Join(result, err)
 			continue
 		}
-		if client.RestartBatchID != 0 || client.RestartPending {
+		if err := resolveXPanelProvisionWrite(ctx, &client); err != nil {
+			result = errors.Join(result, err)
 			continue
 		}
+		if err := resolveXPanelEnableWrite(ctx, &client); err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		// A late remote write can re-enable a client even while a restart is
+		// queued. Check the panel again instead of trusting the pending flag.
 		disabled, err := xPanelClientDisabled(ctx, client)
 		if client.ProvisionPending && errors.Is(err, errXPanelClientMissing) {
 			continue
@@ -305,7 +614,7 @@ func disableQuotaClients(ctx context.Context, clients []models.SubscriptionClien
 			}
 		}
 		if !disabled {
-			writeErr := xPanelUpdateClient(ctx, client, map[string]bool{"enable": false})
+			writeErr := setXPanelClientEnabled(ctx, client, false, nil)
 			disabled, err = xPanelClientDisabled(ctx, client)
 			if !disabled {
 				err = errors.Join(writeErr, err, errors.New("X-Panel did not confirm client disable"))
@@ -359,8 +668,24 @@ func StartSubscriptionQuotaMonitor() {
 			if err != nil {
 				log.Printf("load subscription quota tasks: %v", err)
 			}
-			// Oldest dispatch first, retaining exhaustion priority for equal timestamps.
+			// A newly expired subscription must not wait behind ordinary traffic
+			// polls when all workers are busy. Already blocked subscriptions retain
+			// their normal retry order so a failing panel cannot starve other work.
+			var newlyExpired []int
+			if err := models.DB.Model(&models.SubscriptionQuota{}).
+				Where("expiry_date <> '' AND expiry_date < ? AND COALESCE(expiry_blocked, 0) = 0", time.Now().In(time.Local).Format(time.DateOnly)).
+				Pluck("subscription_id", &newlyExpired).Error; err != nil {
+				log.Printf("load expired subscription quota tasks: %v", err)
+			}
+			expiredPriority := make(map[int]bool, len(newlyExpired))
+			for _, id := range newlyExpired {
+				expiredPriority[id] = true
+			}
+			// Oldest dispatch first within each priority group.
 			sort.SliceStable(ids, func(i, j int) bool {
+				if expiredPriority[ids[i]] != expiredPriority[ids[j]] {
+					return expiredPriority[ids[i]]
+				}
 				return lastDispatch[ids[i]].Before(lastDispatch[ids[j]])
 			})
 			for _, id := range ids {
@@ -495,12 +820,19 @@ func SubscriptionQuotaGet(c *gin.Context) {
 
 func SubscriptionQuotaSet(c *gin.Context) {
 	var req struct {
-		Total int64 `json:"total_bytes"`
+		Total    int64                 `json:"total_bytes"`
+		Schedule *models.QuotaSchedule `json:"schedule"`
 	}
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil || c.ShouldBindJSON(&req) != nil || req.Total < 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"msg": "Invalid subscription quota"})
 		return
+	}
+	if req.Schedule != nil {
+		if err := validateQuotaSchedule(req.Schedule); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"msg": err.Error()})
+			return
+		}
 	}
 	defer lockSubscriptionQuota(id)()
 	if err := models.DB.First(&models.Subcription{}, id).Error; err != nil {
@@ -521,7 +853,36 @@ func SubscriptionQuotaSet(c *gin.Context) {
 	quota := models.SubscriptionQuota{SubscriptionID: id}
 	err = models.DB.FirstOrCreate(&quota, "subscription_id = ?", id).Error
 	if err == nil {
-		err = models.DB.Model(&quota).Update("total_bytes", req.Total).Error
+		updates := map[string]any{"total_bytes": req.Total}
+		if req.Schedule != nil {
+			if quota.ExpiryDate != req.Schedule.ExpiryDate {
+				var uncertain int64
+				if err := models.DB.Model(&models.SubscriptionClientBinding{}).
+					Where("subscription_id = ? AND (rename_state = ? OR expiry_write_pending = ? OR enable_write_pending = ? OR provision_write_pending = ?)", id, renameSent, true, true, true).Count(&uncertain).Error; err != nil {
+					c.Status(http.StatusInternalServerError)
+					return
+				}
+				if uncertain > 0 {
+					c.JSON(http.StatusConflict, gin.H{"msg": "Confirm pending X-Panel changes before changing the expiry date"})
+					return
+				}
+			}
+			updates["panel_expiry_managed"] = quota.PanelExpiryManaged || quota.ExpiryDate != "" || req.Schedule.ExpiryDate != ""
+			updates["expiry_date"] = req.Schedule.ExpiryDate
+			updates["reset_cycle"] = req.Schedule.ResetCycle
+			updates["reset_days"] = req.Schedule.ResetDays
+			if quota.ResetCycle != req.Schedule.ResetCycle || quota.ResetDays != req.Schedule.ResetDays {
+				updates["next_reset_at"] = nextQuotaReset(*req.Schedule, time.Now())
+			}
+		}
+		if quota.ActivationConfig != "" {
+			c.JSON(http.StatusConflict, gin.H{"msg": models.ErrSubscriptionActivationPending.Error()})
+			return
+		}
+		err = models.DB.Model(&quota).Updates(updates).Error
+		if err == nil {
+			err = models.DB.First(&quota, id).Error
+		}
 	}
 	if err != nil {
 		c.Status(http.StatusInternalServerError)
@@ -569,7 +930,7 @@ func SubscriptionClientBind(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"msg": err.Error()})
 		return
 	}
-	binding.Upload, binding.Download, binding.Total, binding.Expiry = traffic.Up, traffic.Down, traffic.Total, traffic.Expiry
+	applyPanelTraffic(&binding, traffic)
 	defer lockSubscriptionQuota(id)()
 	err = models.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.First(&models.Subcription{}, id).Error; err != nil {
@@ -612,6 +973,10 @@ func SubscriptionClientSetLimit(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"msg": "Subscription quota is exhausted or unavailable"})
 		return
 	}
+	if binding.InboundID > 0 {
+		c.JSON(http.StatusConflict, gin.H{"msg": "Manage X-Panel usage through the subscription quota"})
+		return
+	}
 	if _, err := readPanelTraffic(c.Request.Context(), binding); err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"msg": err.Error()})
 		return
@@ -649,11 +1014,17 @@ func subscriptionQuotaInfoFrom(db *gorm.DB, id int) string {
 		return max(0, value.total-saturatedAdd(value.up, value.down))
 	}
 	var earliestExpiry int64
+	if expiry := quotaExpiryAt(quota.ExpiryDate); !expiry.IsZero() {
+		earliestExpiry = expiry.Unix()
+	}
 	aggregate := traffic{total: quota.TotalBytes}
 	for _, client := range clients {
 		aggregate.up = saturatedAdd(aggregate.up, weightedTraffic(client.Upload, client.TrafficMultiplier))
 		aggregate.down = saturatedAdd(aggregate.down, weightedTraffic(client.Download, client.TrafficMultiplier))
 		candidate := traffic{up: client.Upload, down: client.Download, total: client.Total, expiry: client.Expiry / 1000}
+		if client.PanelSampleInitialized {
+			candidate.up, candidate.down = client.LastPanelUpload, client.LastPanelDownload
+		}
 		if candidate.expiry > 0 && (earliestExpiry == 0 || candidate.expiry < earliestExpiry) {
 			earliestExpiry = candidate.expiry
 		}
@@ -661,6 +1032,8 @@ func subscriptionQuotaInfoFrom(db *gorm.DB, id int) string {
 			best = candidate
 		}
 	}
+	aggregate.up = max(0, aggregate.up-quota.CycleUpload)
+	aggregate.down = max(0, aggregate.down-quota.CycleDownload)
 	if quota.Exhausted && !quota.TrafficUnavailable && aggregate.total <= 0 {
 		aggregate.total = max(1, saturatedAdd(aggregate.up, aggregate.down))
 	}
@@ -670,7 +1043,7 @@ func subscriptionQuotaInfoFrom(db *gorm.DB, id int) string {
 	if quota.Exhausted || remaining(aggregate) < remaining(best) {
 		best = aggregate
 	}
-	if best.total == 0 && len(clients) == 0 {
+	if best.total == 0 && len(clients) == 0 && earliestExpiry == 0 {
 		return ""
 	}
 	return fmt.Sprintf("upload=%d; download=%d; total=%d; expire=%d", best.up, best.down, best.total, earliestExpiry)
@@ -702,6 +1075,9 @@ func filterSubscriptionBindings(db *gorm.DB, id int, links, names []string, rout
 	err := db.First(&quota, "subscription_id = ?", id).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil, err
+	}
+	if quotaExpired(quota, time.Now()) {
+		return nil, nil, nil
 	}
 	if quota.Provisioning {
 		return nil, nil, errors.New("X-Panel clients are still being provisioned")

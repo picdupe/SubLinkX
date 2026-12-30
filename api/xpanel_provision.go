@@ -113,10 +113,20 @@ func prepareXPanelProvision(ctx context.Context, sub models.Subcription, raw str
 		return nil, nil, nil
 	}
 	var req struct {
-		TotalBytes int64 `json:"total_bytes"`
+		TotalBytes int64                 `json:"total_bytes"`
+		Schedule   *models.QuotaSchedule `json:"schedule"`
 	}
 	if json.Unmarshal([]byte(raw), &req) != nil || req.TotalBytes <= 0 {
 		return nil, nil, errors.New("a positive total quota is required")
+	}
+	quota := &models.SubscriptionQuota{TotalBytes: req.TotalBytes, Provisioning: true}
+	if req.Schedule != nil {
+		if err := validateQuotaSchedule(req.Schedule); err != nil {
+			return nil, nil, err
+		}
+		quota.QuotaSchedule = *req.Schedule
+		quota.PanelExpiryManaged = req.Schedule.ExpiryDate != ""
+		quota.NextResetAt = nextQuotaReset(*req.Schedule, time.Now())
 	}
 	clients, err := prepareMissingXPanelBindings(ctx, sub, nil)
 	if err != nil {
@@ -125,7 +135,7 @@ func prepareXPanelProvision(ctx context.Context, sub models.Subcription, raw str
 	if len(clients) == 0 {
 		return nil, nil, errors.New("usage management requires at least one client")
 	}
-	return &models.SubscriptionQuota{TotalBytes: req.TotalBytes, Provisioning: true}, clients, nil
+	return quota, clients, nil
 }
 
 func prepareMissingXPanelBindings(ctx context.Context, sub models.Subcription, existing []models.SubscriptionClientBinding) ([]models.SubscriptionClientBinding, error) {
@@ -280,7 +290,7 @@ func reconcileSubscriptionRelayBindings(ctx context.Context, id int) error {
 		} else if _, ok := selectedRoutes[client.RelayRouteID]; !ok {
 			continue
 		}
-		if err := ensureXPanelClients(ctx, []models.SubscriptionClientBinding{client}); err != nil {
+		if err := ensureXPanelClients(ctx, []models.SubscriptionClientBinding{client}, quota.QuotaSchedule); err != nil {
 			return err
 		}
 		if err := models.DB.Model(&client).Update("provision_pending", false).Error; err != nil {
@@ -290,8 +300,12 @@ func reconcileSubscriptionRelayBindings(ctx context.Context, id int) error {
 	return nil
 }
 
-func ensureXPanelClients(ctx context.Context, clients []models.SubscriptionClientBinding) error {
+func ensureXPanelClients(ctx context.Context, clients []models.SubscriptionClientBinding, schedule models.QuotaSchedule) error {
+	expiry := panelExpiryMillis(schedule.ExpiryDate)
 	for _, binding := range clients {
+		if err := models.DB.Where("uuid = ?", binding.UUID).First(&binding).Error; err != nil {
+			return err
+		}
 		var inbound xPanelInbound
 		path := fmt.Sprintf("%s/get/%d", xPanelInbounds, binding.InboundID)
 		if err := xPanelRequest(ctx, binding, http.MethodGet, path, nil, &inbound); err != nil {
@@ -303,7 +317,18 @@ func ensureXPanelClients(ctx context.Context, clients []models.SubscriptionClien
 			if email != binding.Email {
 				return errors.New("provisioned UUID is already assigned to another account")
 			}
+			if err := confirmXPanelProvision(binding); err != nil {
+				return err
+			}
+			if expiry != 0 {
+				if err := syncPanelClientExpiry(ctx, binding, expiry); err != nil {
+					return err
+				}
+			}
 			continue
+		}
+		if binding.ProvisionWritePending {
+			return errors.New("X-Panel client creation is unconfirmed; waiting for the remote result")
 		}
 		source, ok := inbound.client(binding.SourceUUID)
 		if !ok {
@@ -311,6 +336,10 @@ func ensureXPanelClients(ctx context.Context, clients []models.SubscriptionClien
 		}
 		client := map[string]json.RawMessage{"enable": json.RawMessage("true"), "totalGB": json.RawMessage("0"), "expiryTime": json.RawMessage("0")}
 		client["id"], _ = json.Marshal(binding.UUID)
+		client["expiryTime"], _ = json.Marshal(expiry)
+		if expiry != 0 && time.Now().UnixMilli() >= expiry {
+			client["enable"] = json.RawMessage("false")
+		}
 		client["email"], _ = json.Marshal(binding.Email)
 		// Only copy protocol-specific fields. The new account has its own identity and counters.
 		for _, field := range []string{"flow", "alterId", "security"} {
@@ -318,7 +347,30 @@ func ensureXPanelClients(ctx context.Context, clients []models.SubscriptionClien
 				client[field] = value
 			}
 		}
-		writeErr := xPanelSaveClient(ctx, binding, "/addClient", client)
+		attempt := binding.ProvisionWriteAttempt + 1
+		claim := models.DB.Model(&binding).
+			Where("COALESCE(provision_write_pending, 0) = 0 AND COALESCE(provision_write_attempt, 0) = ?", binding.ProvisionWriteAttempt).
+			Updates(map[string]any{"provision_write_pending": true, "provision_write_attempt": attempt, "provision_write_sent_at": time.Now().Unix()})
+		if claim.Error != nil || claim.RowsAffected != 1 {
+			return errors.Join(claim.Error, errors.New("X-Panel client creation was already claimed"))
+		}
+		binding.ProvisionWriteAttempt = attempt
+		binding.ProvisionWritePending = true
+		sent := false
+		writeErr := xPanelSaveClientChecked(ctx, binding, "/addClient", client, false, func() bool {
+			var enabled bool
+			_ = json.Unmarshal(client["enable"], &enabled)
+			if enabled && expiry != 0 && time.Now().UnixMilli() >= expiry {
+				return false
+			}
+			sent = true
+			return true
+		})
+		if !sent {
+			clear := models.DB.Model(&binding).Where("provision_write_pending = ? AND provision_write_attempt = ?", true, binding.ProvisionWriteAttempt).
+				Update("provision_write_pending", false)
+			return errors.Join(writeErr, clear.Error)
+		}
 		// A failed HTTP request may still have created the client.
 		if _, err := xPanelGetClient(ctx, binding); err != nil {
 			if writeErr != nil {
@@ -326,12 +378,20 @@ func ensureXPanelClients(ctx context.Context, clients []models.SubscriptionClien
 			}
 			return err
 		}
+		if err := confirmXPanelProvision(binding); err != nil {
+			return err
+		}
+		if expiry != 0 {
+			if err := syncPanelClientExpiry(ctx, binding, expiry); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
 func provisionXPanelClients(ctx context.Context, quota models.SubscriptionQuota, clients []models.SubscriptionClientBinding) error {
-	if err := ensureXPanelClients(ctx, clients); err != nil {
+	if err := ensureXPanelClients(ctx, clients, quota.QuotaSchedule); err != nil {
 		return err
 	}
 	return models.DB.Model(&quota).Update("provisioning", false).Error

@@ -55,6 +55,13 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 			resume := func() { releaseOnce.Do(func() { close(release) }) }
 			var remoteMu sync.Mutex
 			clients := map[string]string{source: "source-client"}
+			disabledClients := make(map[string]bool)
+			clientExpiry := make(map[string]int64)
+			var enableWrites int
+			var sampleUp int64
+			var failTraffic bool
+			var trafficSamples int
+			var advanceAfterSamples func()
 			var addCalls []string
 			var failAddUUID string
 			var pauseEnabled atomic.Bool
@@ -91,11 +98,52 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 				}
 				remoteMu.Lock()
 				defer remoteMu.Unlock()
+				if strings.HasPrefix(path, "/updateClient/") {
+					var body struct{ Settings string }
+					var settings struct {
+						Clients []struct {
+							ID     string
+							Enable bool
+							Expiry int64 `json:"expiryTime"`
+						}
+					}
+					if json.NewDecoder(r.Body).Decode(&body) != nil || json.Unmarshal([]byte(body.Settings), &settings) != nil || len(settings.Clients) != 1 {
+						http.Error(w, "invalid updateClient request", 400)
+						return
+					}
+					client := settings.Clients[0]
+					disabledClients[client.ID] = !client.Enable
+					clientExpiry[client.ID] = client.Expiry
+					if client.Enable {
+						enableWrites++
+					}
+					send(nil)
+					return
+				}
+				if email, ok := strings.CutPrefix(path, "/getClientTraffics/"); ok {
+					if failTraffic {
+						http.Error(w, "traffic unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					trafficSamples++
+					var expiry int64
+					for id, name := range clients {
+						if name == email {
+							expiry = clientExpiry[id]
+						}
+					}
+					send(map[string]any{"email": email, "inboundId": 1, "up": sampleUp, "down": 0, "expiryTime": expiry})
+					if trafficSamples >= 4 && advanceAfterSamples != nil {
+						advanceAfterSamples()
+						advanceAfterSamples = nil
+					}
+					return
+				}
 				switch path {
 				case "/list", "/get/1":
-					var entries []map[string]string
+					var entries []map[string]any
 					for id, email := range clients {
-						entries = append(entries, map[string]string{"id": id, "email": email})
+						entries = append(entries, map[string]any{"id": id, "email": email, "enable": !disabledClients[id], "expiryTime": clientExpiry[id]})
 					}
 					settings, _ := json.Marshal(map[string]any{"clients": entries})
 					inbound := xPanelInbound{ID: 1, Protocol: "vless", Settings: string(settings)}
@@ -109,7 +157,12 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 						ID       int
 						Settings string
 					}
-					var settings struct{ Clients []struct{ ID, Email string } }
+					var settings struct {
+						Clients []struct {
+							ID, Email string
+							Expiry    int64 `json:"expiryTime"`
+						}
+					}
 					if json.NewDecoder(r.Body).Decode(&body) != nil || body.ID != 1 ||
 						json.Unmarshal([]byte(body.Settings), &settings) != nil || len(settings.Clients) != 1 {
 						http.Error(w, "invalid addClient request", 400)
@@ -122,6 +175,7 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 						return
 					}
 					clients[client.ID] = client.Email
+					clientExpiry[client.ID] = client.Expiry
 					// The write succeeds, but the caller sees a failed response.
 					http.Error(w, "upstream response lost", 502)
 				default:
@@ -148,9 +202,11 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 			router := gin.New()
 			router.POST("/create", SubAdd)
 			router.POST("/update", SubUpdate)
+			router.PUT("/quota/:id", SubscriptionQuotaSet)
 			router.POST("/node", NodeAdd)
 			router.POST("/node/update", NodeUpdadte)
 			router.POST("/cancel", SubCreationCancel)
+			router.POST("/quota/:id/clients/:uuid/provision/recover", RecoverPanelProvisionWrite)
 			key := strings.Repeat("c", 32)
 			form := url.Values{
 				"relay_routes": {fmt.Sprint(route.ID)}, "creation_key": {key}, "name": {"managed"}, "nodes": {"test-node"}, "config": {"{}"},
@@ -487,6 +543,20 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 				t.Fatalf("partial provisioning replaced the original subscription: %d %s", rec.Code, rec.Body)
 			}
 			failAddUUID = ""
+			beforeRetry := len(addCalls)
+			if err := reconcileSubscriptionRelayBindings(context.Background(), oldSubscription.ID); err == nil || len(addCalls) != beforeRetry {
+				t.Fatalf("uncertain creation was resent: calls=%d err=%v", len(addCalls), err)
+			}
+			var failed models.SubscriptionClientBinding
+			if err := db.Where("subscription_id = ? AND provision_write_pending = ?", oldSubscription.ID, true).First(&failed).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Model(&failed).Update("provision_write_sent_at", time.Now().Add(-2*time.Minute).Unix()).Error; err != nil {
+				t.Fatal(err)
+			}
+			recovery := send(fmt.Sprintf("/quota/%d/clients/%s/provision/recover", oldSubscription.ID, failed.UUID), "application/json",
+				fmt.Sprintf(`{"attempt":%d}`, failed.ProvisionWriteAttempt))
+			expect(recovery, http.StatusOK)
 			for i := 0; i < 2; i++ {
 				if err := reconcileSubscriptionRelayBindings(context.Background(), oldSubscription.ID); err != nil {
 					t.Fatal(err)
@@ -533,6 +603,107 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 			payload := node.Base64Decode(renamedExport.Body.String())
 			if !strings.Contains(payload, "#renamed%20node") || !strings.Contains(payload, "#renamed%20node%20%7C%20relay") || len(addCalls) != 7 {
 				t.Fatal("renaming the node did not propagate to exported links or caused new clients")
+			}
+			req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/quota/%d", migrated.ID),
+				strings.NewReader(`{"total_bytes":1000000,"schedule":{"expiry_date":"2000-01-01","reset_cycle":"days","reset_days":30}}`))
+			req.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, req)
+			expect(recorder, http.StatusOK)
+			if err := refreshSubscriptionQuota(context.Background(), migrated.ID); err != nil {
+				t.Fatal(err)
+			}
+			remoteMu.Lock()
+			for _, binding := range migratedBindings {
+				if !disabledClients[binding.UUID] || clientExpiry[binding.UUID] != panelExpiryMillis("2000-01-01") {
+					remoteMu.Unlock()
+					t.Fatal("expired subscription left a bound client enabled")
+				}
+			}
+			remoteMu.Unlock()
+			var expired models.SubscriptionQuota
+			if err := db.First(&expired, migrated.ID).Error; err != nil || !expired.ExpiryBlocked ||
+				expired.ResetDays != 30 || expired.TotalBytes != 1000000 || expired.NextResetAt <= 0 {
+				t.Fatalf("expired quota or schedule not persisted: %+v (%v)", expired, err)
+			}
+			cutoff := quotaExpiryAt(expired.ExpiryDate)
+			start := cutoff.Add(-time.Second)
+			var clockSecond atomic.Int64
+			clockSecond.Store(start.Unix())
+			now := func() time.Time { return time.Unix(clockSecond.Load(), 0) }
+			if err := db.Model(&expired).Updates(map[string]any{
+				"expiry_blocked": false, "exhausted": true, "recovering": true,
+				"next_reset_at": start.Add(-time.Hour).Unix(),
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, binding := range migratedBindings {
+				if err := db.Model(&binding).Updates(map[string]any{
+					"upload": 100, "panel_sample_initialized": true, "last_panel_upload": 100,
+					"restart_pending": false, "runtime_blocked": true,
+				}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			remoteMu.Lock()
+			failTraffic = true
+			remoteMu.Unlock()
+			if err := refreshQuotaUsageWithClock(context.Background(), migrated.ID, false, now); err == nil {
+				t.Fatal("failed traffic sample unexpectedly succeeded")
+			}
+			remoteMu.Lock()
+			failTraffic = false
+			sampleUp = 130
+			trafficSamples = 0
+			advanceAfterSamples = func() { clockSecond.Store(cutoff.Unix()) }
+			remoteMu.Unlock()
+			if err := refreshQuotaUsageWithClock(context.Background(), migrated.ID, false, now); err != nil {
+				t.Fatal(err)
+			}
+			remoteMu.Lock()
+			writes := enableWrites
+			remoteMu.Unlock()
+			if writes != 0 {
+				t.Fatalf("recovery enabled %d expired clients", writes)
+			}
+			var resetQuota models.SubscriptionQuota
+			if err := db.First(&resetQuota, migrated.ID).Error; err != nil || !resetQuota.ExpiryBlocked || resetQuota.CycleUpload != 300 {
+				t.Fatalf("late reset lost its pre-reset baseline: %+v (%v)", resetQuota, err)
+			}
+			for _, binding := range migratedBindings {
+				var saved models.SubscriptionClientBinding
+				if err := db.Where("uuid = ?", binding.UUID).First(&saved).Error; err != nil || saved.Upload != 130 || saved.SubscriptionID != migrated.ID {
+					t.Fatalf("reset changed UUID or cumulative usage: %+v (%v)", saved, err)
+				}
+			}
+			// Renew after the boundary. The panel must receive the new deadline
+			// without replacing identities or moving the already saved baseline.
+			renew := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/quota/%d", migrated.ID),
+				strings.NewReader(`{"total_bytes":1000000,"schedule":{"expiry_date":"2099-01-01","reset_cycle":"days","reset_days":30}}`))
+			renew.Header.Set("Content-Type", "application/json")
+			renewed := httptest.NewRecorder()
+			router.ServeHTTP(renewed, renew)
+			expect(renewed, http.StatusOK)
+			if err := refreshQuotaUsageWithClock(context.Background(), migrated.ID, true, now); err != nil {
+				t.Fatal(err)
+			}
+			var renewedQuota models.SubscriptionQuota
+			if err := db.First(&renewedQuota, migrated.ID).Error; err != nil || renewedQuota.CycleUpload != resetQuota.CycleUpload || renewedQuota.ExpiryBlocked {
+				t.Fatalf("renewal changed the cycle baseline: %+v (%v)", renewedQuota, err)
+			}
+			remoteMu.Lock()
+			for _, binding := range migratedBindings {
+				if disabledClients[binding.UUID] || clientExpiry[binding.UUID] != panelExpiryMillis("2099-01-01") {
+					remoteMu.Unlock()
+					t.Fatal("renewal did not restore the original client with the new expiry")
+				}
+			}
+			remoteMu.Unlock()
+			for _, binding := range migratedBindings {
+				var saved models.SubscriptionClientBinding
+				if err := db.Where("uuid = ?", binding.UUID).First(&saved).Error; err != nil || saved.Upload != 130 || saved.ExpiryWritePending || saved.SubscriptionID != migrated.ID {
+					t.Fatalf("renewal changed UUID or cumulative usage: %+v (%v)", saved, err)
+				}
 			}
 		})
 	}

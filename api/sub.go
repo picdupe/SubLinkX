@@ -496,15 +496,23 @@ func SubUpdate(c *gin.Context) {
 			return
 		}
 		var requested struct {
-			TotalBytes int64 `json:"total_bytes"`
+			TotalBytes int64                 `json:"total_bytes"`
+			Schedule   *models.QuotaSchedule `json:"schedule"`
 		}
 		raw := c.PostForm("xpanel_usage")
 		if raw != "" && (json.Unmarshal([]byte(raw), &requested) != nil || requested.TotalBytes != staged.TotalBytes) {
 			c.JSON(http.StatusConflict, gin.H{"msg": models.ErrSubscriptionActivationPending.Error()})
 			return
 		}
-		retry, err := encodeQuotaActivation(NewSub, staged.TotalBytes)
-		if err != nil || retry != activeQuota.ActivationConfig {
+		if requested.Schedule != nil {
+			if validateQuotaSchedule(requested.Schedule) != nil || *requested.Schedule != staged.Schedule {
+				c.JSON(http.StatusConflict, gin.H{"msg": models.ErrSubscriptionActivationPending.Error()})
+				return
+			}
+		}
+		retry, err := encodeQuotaActivation(NewSub, staged.TotalBytes, staged.Schedule)
+		original, marshalErr := json.Marshal(staged)
+		if err != nil || marshalErr != nil || retry != string(original) {
 			c.JSON(http.StatusConflict, gin.H{"msg": models.ErrSubscriptionActivationPending.Error()})
 			return
 		}
@@ -529,7 +537,7 @@ func SubUpdate(c *gin.Context) {
 	}
 	var activationConfig string
 	if enableQuota != nil {
-		activationConfig, err = encodeQuotaActivation(NewSub, enableQuota.TotalBytes)
+		activationConfig, err = encodeQuotaActivation(NewSub, enableQuota.TotalBytes, enableQuota.QuotaSchedule)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"msg": "Unable to stage subscription usage settings"})
 			return

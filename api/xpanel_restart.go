@@ -92,6 +92,13 @@ func queueXPanelRestarts() error {
 }
 
 func processXPanelRestart(ctx context.Context, batch models.XPanelRestartBatch) error {
+	return processXPanelRestartWithClock(ctx, batch, time.Now)
+}
+
+func processXPanelRestartWithClock(ctx context.Context, batch models.XPanelRestartBatch, now func() time.Time) error {
+	if batch.State != restartQueued && batch.State != restartConfirm {
+		return nil
+	}
 	var clients []models.SubscriptionClientBinding
 	if err := models.DB.Where("restart_batch_id = ?", batch.ID).Order("uuid").Find(&clients).Error; err != nil {
 		return err
@@ -99,28 +106,90 @@ func processXPanelRestart(ctx context.Context, batch models.XPanelRestartBatch) 
 	if len(clients) == 0 {
 		return removeEmptyXPanelRestartBatch(batch)
 	}
+	if batch.State == restartConfirm && batch.ConfirmationSource != "api" && batch.ConfirmationSource != "operator" {
+		// Older batches did not record proof of an acknowledged restart.
+		return models.DB.Model(&batch).Where("state = ? AND COALESCE(confirmation_source, '') NOT IN ?", restartConfirm, []string{"api", "operator"}).
+			Update("state", restartSending).Error
+	}
 	if batch.State == restartQueued {
-		sentAt := time.Now().Unix()
+		type expiryProtection struct {
+			date    string
+			attempt uint64
+			expired bool
+		}
+		protected := make(map[string]expiryProtection)
+		candidates, err := panelExpiryCandidates(batch.PanelURL)
+		if err != nil {
+			return err
+		}
+		for _, candidate := range candidates {
+			expiry := quotaExpiryAt(candidate.ExpiryDate)
+			expired := !expiry.IsZero() && !now().Before(expiry)
+			if err := prepareXPanelClientExpiryForRestart(ctx, candidate, expired, now); err != nil {
+				return err
+			}
+			protected[candidate.UUID] = expiryProtection{candidate.ExpiryDate, candidate.RenameAttempt, expired}
+		}
+		// Authenticate with a read before claiming the non-idempotent restart.
+		if err := xPanelRequest(ctx, clients[0], http.MethodGet, "/panel/api/server/status", nil, nil); err != nil {
+			return err
+		}
+		sentAt := now().Unix()
 		attempt := batch.Attempt + 1
 		claim := models.DB.Model(&batch).Where("state = ? AND COALESCE(attempt, 0) = ?", restartQueued, batch.Attempt).
-			Updates(map[string]any{"state": restartSending, "sent_at": sentAt, "attempt": attempt})
+			Updates(map[string]any{"state": restartSending, "sent_at": sentAt, "attempt": attempt, "confirmation_source": ""})
 		if claim.Error != nil || claim.RowsAffected != 1 {
 			return claim.Error
 		}
 		restartCtx, cancel := context.WithTimeout(ctx, restartRequestTimeout)
-		err := xPanelRestartXray(restartCtx, clients[0])
+		restartPrevented := false
+		dispatchReady := false
+		err = xPanelRestartXray(restartCtx, clients[0], func() bool {
+			// This runs under the panel mutation lock immediately before sending.
+			// A late client write could otherwise change the config being loaded.
+			var uncertain int64
+			check := models.DB.Model(&models.SubscriptionClientBinding{}).
+				Where("RTRIM(panel_url, '/') = ? AND inbound_id > 0 AND (COALESCE(enable_write_pending, 0) = 1 OR COALESCE(expiry_write_pending, 0) = 1 OR COALESCE(provision_write_pending, 0) = 1 OR rename_state = ?)", strings.TrimRight(batch.PanelURL, "/"), renameSent).
+				Count(&uncertain)
+			if check.Error != nil || uncertain != 0 {
+				restartPrevented = true
+				return false
+			}
+			current, checkErr := panelExpiryCandidates(batch.PanelURL)
+			if checkErr == nil {
+				for _, candidate := range current {
+					expiry := quotaExpiryAt(candidate.ExpiryDate)
+					expired := !expiry.IsZero() && !now().Before(expiry)
+					if protected[candidate.UUID] != (expiryProtection{candidate.ExpiryDate, candidate.RenameAttempt, expired}) ||
+						(!expiry.IsZero() && !now().Before(expiry) && candidate.RenameState == renameSent) {
+						restartPrevented = true
+						return false
+					}
+				}
+			}
+			if checkErr == nil {
+				checkErr = models.DB.Model(&models.SubscriptionClientBinding{}).Where("restart_batch_id = ?", batch.ID).
+					UpdateColumn("restart_revision", gorm.Expr("config_revision")).Error
+			}
+			restartPrevented = checkErr != nil
+			dispatchReady = !restartPrevented
+			return !restartPrevented
+		})
 		cancel()
 		claimState := func() *gorm.DB {
 			return models.DB.Model(&batch).Where("state = ? AND attempt = ?", restartSending, attempt)
 		}
 		if err != nil {
-			if errors.Is(err, errXPanelRejected) || errors.Is(err, errXPanelSession) || errors.Is(err, errXPanelLogin) {
+			if restartPrevented || !dispatchReady {
 				return errors.Join(err, claimState().Update("state", restartQueued).Error)
 			}
-			// A transport or decode failure may mean the restart already ran.
+			// Even 401/3xx may come from a proxy after the restart ran.
+			// Leave the attempt in sending state for explicit recovery.
 			return fmt.Errorf("restart result uncertain; automatic resend is paused: %w", err)
 		}
-		result := claimState().Update("state", restartConfirm)
+		// X-Panel returns success only after RestartXray has started the
+		// generated configuration. A running status alone is insufficient.
+		result := claimState().Updates(map[string]any{"state": restartConfirm, "confirmation_source": "api"})
 		if result.Error != nil || result.RowsAffected != 1 {
 			return result.Error
 		}
@@ -130,22 +199,119 @@ func processXPanelRestart(ctx context.Context, batch models.XPanelRestartBatch) 
 	}
 	var result error
 	for _, client := range clients {
-		disabled, err := xPanelClientDisabled(ctx, client)
-		if err != nil {
+		unlock := lockSubscriptionQuota(client.SubscriptionID)
+		if err := models.DB.Where("uuid = ? AND restart_batch_id = ?", client.UUID, batch.ID).First(&client).Error; err != nil {
+			unlock()
 			result = errors.Join(result, err)
 			continue
 		}
+		var quota models.SubscriptionQuota
+		quotaErr := models.DB.First(&quota, "subscription_id = ?", client.SubscriptionID).Error
+		if quotaErr != nil && !errors.Is(quotaErr, gorm.ErrRecordNotFound) {
+			unlock()
+			result = errors.Join(result, quotaErr)
+			continue
+		}
+		expired := quotaExpired(quota, now())
+		disabled, err := xPanelClientDisabled(ctx, client)
+		if err != nil {
+			unlock()
+			result = errors.Join(result, err)
+			continue
+		}
+		changedAfterDispatch := expired && !disabled
+		if expired {
+			if err := ensureExpiredXPanelClientDisabled(ctx, client); err != nil {
+				unlock()
+				result = errors.Join(result, err)
+				continue
+			}
+		}
+		disabled, err = xPanelClientDisabled(ctx, client)
+		if err != nil {
+			unlock()
+			result = errors.Join(result, err)
+			continue
+		}
+		// If expiry happened after dispatch, the panel may have loaded the
+		// earlier configuration. Queue a fresh restart after the disable.
+		restartAgain := changedAfterDispatch || client.ConfigRevision != client.RestartRevision ||
+			client.EnableWritePending || client.ExpiryWritePending || client.RenameState == renameSent ||
+			(expired && quotaExpiryAt(quota.ExpiryDate).Unix() > batch.SentAt)
 		// If an external change re-enabled this client, the quota worker will disable it
 		// and enqueue a fresh batch.
 		err = models.DB.Model(&client).Where("restart_batch_id = ?", batch.ID).Updates(map[string]any{
-			"restart_batch_id": 0, "restart_pending": false, "blocked": disabled, "runtime_blocked": disabled,
+			"restart_batch_id": 0, "restart_pending": restartAgain, "blocked": disabled, "runtime_blocked": disabled && !restartAgain,
 		}).Error
+		unlock()
 		result = errors.Join(result, err)
 	}
 	if result != nil {
 		return result
 	}
 	return removeEmptyXPanelRestartBatch(batch)
+}
+
+type panelExpiryCandidate struct {
+	models.SubscriptionClientBinding
+	ExpiryDate string
+}
+
+func panelExpiryCandidates(panel string) ([]panelExpiryCandidate, error) {
+	var candidates []panelExpiryCandidate
+	err := models.DB.Model(&models.SubscriptionClientBinding{}).
+		Select("subscription_client_bindings.*, quota.expiry_date").
+		Joins("JOIN (?) AS quota ON quota.subscription_id = subscription_client_bindings.subscription_id",
+			models.DB.Model(&models.SubscriptionQuota{}).Select("subscription_id", "expiry_date").Where("expiry_date <> '' OR panel_expiry_managed = ?", true)).
+		Where("RTRIM(subscription_client_bindings.panel_url, '/') = ? AND subscription_client_bindings.inbound_id > 0", strings.TrimRight(panel, "/")).
+		Find(&candidates).Error
+	return candidates, err
+}
+
+func prepareXPanelClientExpiryForRestart(ctx context.Context, candidate panelExpiryCandidate, expired bool, now func() time.Time) error {
+	client := candidate.SubscriptionClientBinding
+	defer lockSubscriptionQuota(client.SubscriptionID)()
+	if err := models.DB.Where("uuid = ?", client.UUID).First(&client).Error; err != nil {
+		return err
+	}
+	// The candidate was collected before taking the subscription lock. A renewal
+	// may have changed its expiry while this worker was waiting for the lock.
+	var quota models.SubscriptionQuota
+	if err := models.DB.First(&quota, "subscription_id = ?", client.SubscriptionID).Error; err != nil {
+		return err
+	}
+	if quota.ExpiryDate != candidate.ExpiryDate || quotaExpired(quota, now()) != expired {
+		return errors.New("subscription expiry changed while preparing Xray restart; retrying")
+	}
+	if expired && client.RenameState == renameSent {
+		// A timed-out write can still be running. Confirm it before loading the inbound.
+		if err := completeXPanelClientRenameWithClock(ctx, &client, now); err != nil {
+			return fmt.Errorf("Xray restart deferred for expired client %s: rename result still unconfirmed: %w", client.UUID, err)
+		}
+	}
+	if err := syncPanelClientExpiry(ctx, client, panelExpiryMillis(candidate.ExpiryDate)); err != nil {
+		return err
+	}
+	if expired {
+		return ensureExpiredXPanelClientDisabled(ctx, client)
+	}
+	return nil
+}
+
+func ensureExpiredXPanelClientDisabled(ctx context.Context, client models.SubscriptionClientBinding) error {
+	disabled, err := xPanelClientDisabled(ctx, client)
+	if errors.Is(err, errXPanelClientMissing) && client.ProvisionPending {
+		return nil
+	}
+	if err != nil || disabled {
+		return err
+	}
+	writeErr := setXPanelClientEnabled(ctx, client, false, nil)
+	disabled, err = xPanelClientDisabled(ctx, client)
+	if err != nil || !disabled {
+		return errors.Join(writeErr, err, errors.New("X-Panel did not confirm expired client disable before restart"))
+	}
+	return nil
 }
 
 func removeEmptyXPanelRestartBatch(batch models.XPanelRestartBatch) error {
@@ -171,10 +337,15 @@ func RecoverXPanelRestart(c *gin.Context) {
 	}
 	members := models.DB.Model(&models.SubscriptionClientBinding{}).Select("restart_batch_id").
 		Where("subscription_id = ? AND restart_batch_id = ?", id, batchID)
+	updates := map[string]any{"state": target, "confirmation_source": ""}
+	if input.Action == "confirm" {
+		// The operator explicitly verified the restart outside SubLinkX.
+		updates["confirmation_source"] = "operator"
+	}
 	result := models.DB.Model(&models.XPanelRestartBatch{}).
 		Where("id = ? AND id IN (?)", batchID, members).
 		Where("state = ? AND COALESCE(attempt, 0) = ? AND COALESCE(sent_at, 0) <= ?", restartSending, *input.Attempt, time.Now().Add(-restartRecoveryDelay).Unix()).
-		Update("state", target)
+		Updates(updates)
 	if result.Error != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"msg": "Could not recover Xray restart"})
 		return

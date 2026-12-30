@@ -63,26 +63,35 @@ func renameLegacyXPanelClients(ctx context.Context, id int, clients []models.Sub
 			continue
 		}
 		target := xPanelClientIdentifier(models.Node{Name: view.NodeName}, view.RelayRouteID, view.RouteName, client.UUID)
-		update := models.DB.Model(&client).Where("email = ? AND COALESCE(pending_email, '') = ''", client.Email).
-			Updates(map[string]any{"pending_email": target, "rename_state": renameReady, "rename_error": "", "rename_traffic_id": record.ID, "rename_all_time": record.AllTime, "rename_upload": record.Up, "rename_download": record.Down,
-				"upload": record.Up, "download": record.Down})
-		if update.Error != nil {
-			result = errors.Join(result, update.Error)
+		applyPanelTraffic(&client, record.panelTraffic)
+		updated, err := saveRenameTraffic(client.SubscriptionID, time.Now, func(tx *gorm.DB) *gorm.DB {
+			updates := panelTrafficUpdates(client)
+			updates["pending_email"], updates["rename_state"], updates["rename_error"] = target, renameReady, ""
+			updates["rename_traffic_id"], updates["rename_all_time"] = record.ID, record.AllTime
+			updates["rename_upload"], updates["rename_download"] = record.Up, record.Down
+			return tx.Model(&client).Where("email = ? AND COALESCE(pending_email, '') = ''", client.Email).
+				Updates(updates)
+		})
+		if err != nil {
+			result = errors.Join(result, err)
 			continue
 		}
-		if update.RowsAffected != 1 {
+		if !updated {
 			continue
 		}
 		client.PendingEmail, client.RenameTrafficID, client.RenameAllTime = target, record.ID, record.AllTime
 		client.RenameState = renameReady
-		client.Upload, client.Download = record.Up, record.Down
 		client.RenameUpload, client.RenameDownload = record.Up, record.Down
 		result = errors.Join(result, completeXPanelClientRename(ctx, &client))
 	}
 	return result
 }
 
-func completeXPanelClientRename(ctx context.Context, binding *models.SubscriptionClientBinding) (resultErr error) {
+func completeXPanelClientRename(ctx context.Context, binding *models.SubscriptionClientBinding) error {
+	return completeXPanelClientRenameWithClock(ctx, binding, time.Now)
+}
+
+func completeXPanelClientRenameWithClock(ctx context.Context, binding *models.SubscriptionClientBinding, now func() time.Time) (resultErr error) {
 	defer func() {
 		if resultErr != nil && binding.RenameError != resultErr.Error() {
 			update := models.DB.Model(binding).Where("pending_email = ? AND COALESCE(rename_state, '') = ? AND rename_attempt = ?", binding.PendingEmail, binding.RenameState, binding.RenameAttempt).
@@ -108,8 +117,16 @@ func completeXPanelClientRename(ctx context.Context, binding *models.Subscriptio
 		if binding.RenameState != renameReady {
 			return errors.New("X-Panel still reports the old identifier; the previous rename result is uncertain")
 		}
+		var pendingExpiry int64
+		if err := models.DB.Model(&models.SubscriptionClientBinding{}).
+			Where("uuid = ? AND expiry_write_pending = ?", binding.UUID, true).Count(&pendingExpiry).Error; err != nil {
+			return err
+		}
+		if pendingExpiry != 0 {
+			return errors.New("X-Panel rename is waiting for expiry write confirmation")
+		}
 		attempt := binding.RenameAttempt + 1
-		claim := models.DB.Model(binding).Where("pending_email = ? AND rename_state = ? AND rename_attempt = ?", binding.PendingEmail, renameReady, binding.RenameAttempt).
+		claim := models.DB.Model(binding).Where("pending_email = ? AND rename_state = ? AND rename_attempt = ? AND COALESCE(enable_write_pending, 0) = 0 AND COALESCE(expiry_write_pending, 0) = 0 AND COALESCE(provision_write_pending, 0) = 0", binding.PendingEmail, renameReady, binding.RenameAttempt).
 			Updates(map[string]any{"rename_state": renameSent, "rename_attempt": attempt})
 		if claim.Error != nil {
 			return claim.Error
@@ -120,7 +137,37 @@ func completeXPanelClientRename(ctx context.Context, binding *models.Subscriptio
 		binding.RenameState, binding.RenameAttempt = renameSent, attempt
 		// Keep the UUID, enable flag, limits and every other setting intact.
 		state["email"], _ = json.Marshal(binding.PendingEmail)
-		writeErr = xPanelSaveClientWithSession(ctx, *binding, "/updateClient/"+url.PathEscape(binding.UUID), state, false)
+		var enabled *bool
+		_ = json.Unmarshal(state["enable"], &enabled)
+		var guardErr error
+		dispatchReady := false
+		writeErr = xPanelSaveClientChecked(ctx, *binding, "/updateClient/"+url.PathEscape(binding.UUID), state, false, func() bool {
+			if enabled != nil && !*enabled {
+				dispatchReady = true
+				return true
+			}
+			var quota models.SubscriptionQuota
+			err := models.DB.First(&quota, binding.SubscriptionID).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				guardErr = err
+			} else if quotaExpired(quota, now()) {
+				guardErr = errors.New("X-Panel rename postponed because the subscription expired")
+			}
+			dispatchReady = guardErr == nil
+			return dispatchReady
+		})
+		if guardErr == nil && errors.Is(writeErr, errXPanelWritePrevented) {
+			guardErr = writeErr
+		}
+		if !dispatchReady {
+			// The request was stopped before sending, so it can be attempted again.
+			reset := models.DB.Model(binding).Where("pending_email = ? AND rename_state = ? AND rename_attempt = ?", binding.PendingEmail, renameSent, attempt).
+				Update("rename_state", renameReady)
+			if reset.Error == nil && reset.RowsAffected == 1 {
+				binding.RenameState = renameReady
+			}
+			return errors.Join(writeErr, guardErr, reset.Error)
+		}
 		if errors.Is(writeErr, errXPanelRejected) {
 			rejected := models.DB.Model(binding).Where("pending_email = ? AND rename_state = ? AND rename_attempt = ?", binding.PendingEmail, renameSent, binding.RenameAttempt).Update("rename_state", renameRejected)
 			if rejected.Error == nil && rejected.RowsAffected == 1 {
@@ -137,8 +184,12 @@ func completeXPanelClientRename(ctx context.Context, binding *models.Subscriptio
 	if err != nil {
 		return errors.Join(writeErr, err)
 	}
-	minUpload := max(binding.RenameUpload, binding.Upload)
-	minDownload := max(binding.RenameDownload, binding.Download)
+	lastUp, lastDown := binding.Upload, binding.Download
+	if binding.PanelSampleInitialized {
+		lastUp, lastDown = binding.LastPanelUpload, binding.LastPanelDownload
+	}
+	minUpload := max(binding.RenameUpload, lastUp)
+	minDownload := max(binding.RenameDownload, lastDown)
 	if record.ID != binding.RenameTrafficID || record.AllTime < binding.RenameAllTime ||
 		record.Up < minUpload || record.Down < minDownload {
 		return fmt.Errorf("X-Panel traffic verification failed: record ID %d (expected %d), upload %d (minimum %d), download %d (minimum %d), lifetime %d (minimum %d)",
@@ -149,24 +200,60 @@ func completeXPanelClientRename(ctx context.Context, binding *models.Subscriptio
 	if _, err := xPanelGetClient(ctx, verified); err != nil {
 		return err
 	}
-	result := models.DB.Model(binding).Where("email = ? AND pending_email = ? AND rename_attempt = ?", binding.Email, binding.PendingEmail, binding.RenameAttempt).
-		Updates(map[string]any{"email": verified.Email, "pending_email": "", "rename_state": "", "rename_error": "", "rename_traffic_id": 0, "rename_all_time": 0, "rename_upload": 0, "rename_download": 0,
-			"upload": record.Up, "download": record.Down})
-	if result.Error != nil {
-		return result.Error
+	applyPanelTraffic(binding, record.panelTraffic)
+	updated, err := saveRenameTraffic(binding.SubscriptionID, now, func(tx *gorm.DB) *gorm.DB {
+		updates := panelTrafficUpdates(*binding)
+		updates["email"], updates["pending_email"], updates["rename_state"], updates["rename_error"] = verified.Email, "", "", ""
+		updates["rename_traffic_id"], updates["rename_all_time"], updates["rename_upload"], updates["rename_download"] = 0, 0, 0, 0
+		updates["config_revision"], updates["restart_pending"] = gorm.Expr("config_revision + 1"), true
+		return tx.Model(binding).Where("email = ? AND pending_email = ? AND rename_attempt = ?", binding.Email, binding.PendingEmail, binding.RenameAttempt).
+			Updates(updates)
+	})
+	if err != nil {
+		return err
 	}
-	if result.RowsAffected != 1 {
+	if !updated {
 		return fmt.Errorf("X-Panel rename state changed for client %s", binding.UUID)
 	}
 	binding.Email, binding.PendingEmail = verified.Email, ""
 	binding.RenameState, binding.RenameError = "", ""
-	binding.Upload, binding.Download = record.Up, record.Down
 	return nil
 }
 
-func refreshBoundClientTraffic(ctx context.Context, binding *models.SubscriptionClientBinding) (panelTraffic, error) {
+// Persist the rollover and the rename sample atomically, in that order.
+func saveRenameTraffic(id int, now func() time.Time, update func(*gorm.DB) *gorm.DB) (bool, error) {
+	var updated bool
+	err := models.DB.Transaction(func(tx *gorm.DB) error {
+		var quota models.SubscriptionQuota
+		err := tx.First(&quota, id).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil {
+			if err := normalizeMonthlyReset(tx, &quota); err != nil {
+				return err
+			}
+		}
+		at := now()
+		if quota.NextResetAt > 0 && at.Unix() >= quota.NextResetAt {
+			var clients []models.SubscriptionClientBinding
+			if err := tx.Where("subscription_id = ?", id).Find(&clients).Error; err != nil {
+				return err
+			}
+			if err := resetQuotaCycle(tx, &quota, clients, at); err != nil {
+				return err
+			}
+		}
+		result := update(tx)
+		updated = result.RowsAffected == 1
+		return result.Error
+	})
+	return updated, err
+}
+
+func refreshBoundClientTraffic(ctx context.Context, binding *models.SubscriptionClientBinding, now func() time.Time) (panelTraffic, error) {
 	if binding.PendingEmail != "" {
-		if err := completeXPanelClientRename(ctx, binding); err != nil {
+		if err := completeXPanelClientRenameWithClock(ctx, binding, now); err != nil {
 			// A rejected rename leaves the old identity usable for accounting.
 			traffic, readErr := readPanelTraffic(ctx, *binding)
 			if readErr != nil {

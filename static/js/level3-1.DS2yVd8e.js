@@ -1,0 +1,1 @@
+import{E as t}from"./el-alert.DoMfIaih.js";import{a8 as e,o,Y as r,a4 as s}from"./index.dfVYZS4b.js";import"./vnode._bC9YI7o.js";const a={style:{padding:"30px"}};const l=e({},[["render",function(e,l){const n=t;return o(),r("div",a,[s(n,{closable:!1,title:e.$t("route.level3a"),type:"error"},null,8,["title"])])}]]);export{l as default};

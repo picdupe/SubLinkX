@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"sublink/models"
 
@@ -17,10 +18,11 @@ type quotaActivation struct {
 	NodeIDs    []int
 	RouteIDs   []uint
 	TotalBytes int64
+	Schedule   models.QuotaSchedule
 }
 
-func encodeQuotaActivation(sub models.Subcription, totalBytes int64) (string, error) {
-	config := quotaActivation{Name: sub.Name, Config: sub.Config, TotalBytes: totalBytes}
+func encodeQuotaActivation(sub models.Subcription, totalBytes int64, schedule models.QuotaSchedule) (string, error) {
+	config := quotaActivation{Name: sub.Name, Config: sub.Config, TotalBytes: totalBytes, Schedule: schedule}
 	for _, node := range sub.Nodes {
 		config.NodeIDs = append(config.NodeIDs, node.ID)
 	}
@@ -47,12 +49,14 @@ func advanceQuotaActivation(ctx context.Context, quota models.SubscriptionQuota,
 	if len(pending) == 0 {
 		return errors.New("No reserved clients for subscription usage activation")
 	}
-	if err := ensureXPanelClients(ctx, pending); err != nil {
+	if err := ensureXPanelClients(ctx, pending, config.Schedule); err != nil {
 		return err
 	}
 	return models.DB.Transaction(func(tx *gorm.DB) error {
 		claim := tx.Model(&quota).Where("activation_config = ? AND exhausted = ?", quota.ActivationConfig, false).
-			Updates(map[string]any{"activation_config": "", "total_bytes": config.TotalBytes})
+			Updates(map[string]any{"activation_config": "", "total_bytes": config.TotalBytes,
+				"expiry_date": config.Schedule.ExpiryDate, "panel_expiry_managed": config.Schedule.ExpiryDate != "", "reset_cycle": config.Schedule.ResetCycle,
+				"reset_days": config.Schedule.ResetDays, "next_reset_at": nextQuotaReset(config.Schedule, time.Now())})
 		if claim.Error != nil {
 			return claim.Error
 		}
