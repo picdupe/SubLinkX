@@ -1117,6 +1117,10 @@ const clientradio = ref('1')
   column-gap: 16px;
 }
 
+.quota-settings-row :deep(.el-select__wrapper) {
+  min-height: 40px;
+}
+
 .quota-settings-row :deep(.el-input-number) {
   width: 140px;
 }
