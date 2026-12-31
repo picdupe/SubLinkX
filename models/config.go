@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -18,9 +21,52 @@ import (
 
 // Config 配置结构体
 type Config struct {
-	JwtSecret  string `yaml:"jwt_secret"`  // JWT密钥
-	ExpireDays int    `yaml:"expire_days"` // 过期天数
-	Port       int    `yaml:"port"`        // 端口号
+	JwtSecret               string `yaml:"jwt_secret"`  // JWT密钥
+	ExpireDays              int    `yaml:"expire_days"` // 过期天数
+	Port                    int    `yaml:"port"`        // 端口号
+	UpstreamProxyURL        string `yaml:"upstream_proxy_url"`
+	PendingUpstreamProxyURL string `yaml:"pending_upstream_proxy_url"`
+}
+
+var upstreamProxyConfigMu sync.Mutex
+var configFileMu sync.RWMutex
+
+func SetUpstreamProxyURL(raw string) error {
+	upstreamProxyConfigMu.Lock()
+	defer upstreamProxyConfigMu.Unlock()
+	cfg := ReadConfig()
+	cfg.UpstreamProxyURL = strings.TrimSpace(raw)
+	cfg.PendingUpstreamProxyURL = ""
+	return writeConfig(cfg)
+}
+
+func SetPendingUpstreamProxyURL(raw string) error {
+	upstreamProxyConfigMu.Lock()
+	defer upstreamProxyConfigMu.Unlock()
+	cfg := ReadConfig()
+	cfg.PendingUpstreamProxyURL = strings.TrimSpace(raw)
+	return writeConfig(cfg)
+}
+
+func ActivatePendingUpstreamProxyURL(raw string) (bool, error) {
+	upstreamProxyConfigMu.Lock()
+	defer upstreamProxyConfigMu.Unlock()
+	cfg := ReadConfig()
+	if cfg.PendingUpstreamProxyURL != strings.TrimSpace(raw) {
+		return false, nil
+	}
+	cfg.UpstreamProxyURL = strings.TrimSpace(raw)
+	cfg.PendingUpstreamProxyURL = ""
+	return true, writeConfig(cfg)
+}
+
+func writeConfig(cfg Config) error {
+	data, err := yaml.Marshal(&cfg)
+	if err != nil {
+		return fmt.Errorf("serialize config: %w", err)
+	}
+	data = []byte(comment + string(data))
+	return writeConfigFile(data)
 }
 
 var comment string = `# jwt_secret: JWT密钥
@@ -37,7 +83,7 @@ func ConfigInit() error {
 		return fmt.Errorf("secure config directory: %w", err)
 	}
 	cfg := Config{ExpireDays: 14, Port: 8000}
-	if data, err := os.ReadFile("./db/config.yaml"); err == nil {
+	if data, err := readConfigFileAt("./db/config.yaml"); err == nil {
 		if err := yaml.Unmarshal(data, &cfg); err != nil {
 			return fmt.Errorf("parse config file: %w", err)
 		}
@@ -67,7 +113,7 @@ func ConfigInit() error {
 
 // 读取配置
 func ReadConfig() Config {
-	file, err := os.ReadFile("./db/config.yaml")
+	file, err := readConfigFileAt("./db/config.yaml")
 	if err != nil {
 		log.Println(err)
 	}
@@ -105,24 +151,54 @@ func SetConfig(newCfg Config) error {
 }
 
 func writeConfigFile(data []byte) error {
-	file, err := os.OpenFile("./db/config.yaml", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+	return writeConfigFileAt("./db/config.yaml", data, restrictConfigFile)
+}
+
+func writeConfigFileAt(path string, data []byte, restrictFile func(string) error) error {
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+	return writeConfigFileAtUnlocked(path, data, restrictFile)
+}
+
+func readConfigFileAt(path string) ([]byte, error) {
+	configFileMu.RLock()
+	defer configFileMu.RUnlock()
+	return os.ReadFile(path)
+}
+
+func writeConfigFileAtUnlocked(path string, data []byte, restrictFile func(string) error) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
 	if err != nil {
-		return fmt.Errorf("open config file: %w", err)
+		return fmt.Errorf("create temporary config file: %w", err)
 	}
-	if err := restrictConfigFile(file.Name()); err != nil {
-		_ = file.Close()
+	tempPath := file.Name()
+	closed := false
+	replaced := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+		if !replaced {
+			_ = os.Remove(tempPath)
+		}
+	}()
+	if err := restrictFile(tempPath); err != nil {
 		return fmt.Errorf("restrict config file permissions: %w", err)
 	}
 	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
 		return fmt.Errorf("write config file: %w", err)
 	}
 	if err := file.Sync(); err != nil {
-		_ = file.Close()
 		return fmt.Errorf("sync config file: %w", err)
 	}
-	if err := file.Close(); err != nil {
-		return fmt.Errorf("close config file: %w", err)
+	closeErr := file.Close()
+	closed = true
+	if closeErr != nil {
+		return fmt.Errorf("close config file: %w", closeErr)
 	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("replace config file: %w", err)
+	}
+	replaced = true
 	return nil
 }

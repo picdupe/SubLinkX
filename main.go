@@ -131,6 +131,10 @@ func main() {
 		log.Fatalf("initialize configuration: %v", err)
 	}
 	config := models.ReadConfig()
+	if err := utils.SetUpstreamProxy(config.UpstreamProxyURL); err != nil {
+		log.Printf("invalid upstream proxy configuration, using direct connections: %v", err)
+		_ = utils.SetUpstreamProxy("")
+	}
 	port := config.Port
 	if command == "run" {
 		runCmd := flag.NewFlagSet("run", flag.ExitOnError)
@@ -207,6 +211,7 @@ func Run(port int) {
 	routers.Templates(r)
 	routers.Version(r, version)
 	routers.Relay(r)
+	routers.Settings(r)
 	api.StartSubscriptionQuotaMonitor()
 	// 启动服务
 	r.Run(fmt.Sprintf("0.0.0.0:%d", port))

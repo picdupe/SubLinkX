@@ -1,4 +1,5 @@
 name: Docker Image CI
+run-name: ${{ github.event.head_commit.message || github.event.commits[0].message || github.ref_name }}
 
 on:
   push:

@@ -1,0 +1,1 @@
+import{cl as n,cd as r,ce as a,cm as t}from"./index.BCVZfEnr.js";var e=n?n.isConcatSpreadable:void 0;function o(n){return r(n)||a(n)||!!(e&&n&&n[e])}function c(n,r,a,e,s){var i=-1,l=n.length;for(a||(a=o),s||(s=[]);++i<l;){var u=n[i];r>0&&a(u)?r>1?c(u,r-1,a,e,s):t(s,u):e||(s[s.length]=u)}return s}function s(n){return(null==n?0:n.length)?c(n,1):[]}export{c as b,s as f};

@@ -31,6 +31,11 @@
     </section>
 
     <section class="settings-section">
+      <h2>{{ $t('settings.upstreamProxy') }}</h2>
+      <UpstreamProxySettings />
+    </section>
+
+    <section class="settings-section">
       <h2>{{ $t("userset.title") }}</h2>
       <PasswordSettings />
     </section>
@@ -41,6 +46,7 @@
 import { useSettingsStore } from "@/store";
 import { ThemeEnum } from "@/enums/ThemeEnum";
 import PasswordSettings from "@/views/settings/PasswordSettings.vue";
+import UpstreamProxySettings from "@/views/settings/UpstreamProxySettings.vue";
 
 const settingsStore = useSettingsStore();
 const isDark = computed({

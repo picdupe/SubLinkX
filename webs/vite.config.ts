@@ -63,6 +63,9 @@ export default defineConfig(({ mode }: ConfigEnv): UserConfig => {
         /** 代理前缀为 /dev-api 的请求  */
         [env.VITE_APP_BASE_API]: {
           changeOrigin: true,
+          configure: (proxy) => {
+            proxy.on("proxyReq", (proxyReq) => proxyReq.removeHeader("origin"));
+          },
           // 接口地址
           target: env.VITE_APP_API_URL,
           rewrite: (path) =>
@@ -71,6 +74,9 @@ export default defineConfig(({ mode }: ConfigEnv): UserConfig => {
         /** Relay Agent 直接请求 /api/agent/v1，开发服务器需转发到 Go 后端。 */
         "/api": {
           changeOrigin: true,
+          configure: (proxy) => {
+            proxy.on("proxyReq", (proxyReq) => proxyReq.removeHeader("origin"));
+          },
           target: env.VITE_APP_API_URL,
         },
       },
