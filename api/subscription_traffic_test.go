@@ -118,14 +118,14 @@ func TestQuotaExpiryUsesServerLocalDate(t *testing.T) {
 	time.Local = time.FixedZone("UTC+8", 8*60*60)
 	t.Cleanup(func() { time.Local = old })
 	cutoff := time.Date(2027, 1, 1, 0, 0, 0, 0, time.Local)
-	if got := quotaExpiryAt("2026-12-31"); !got.Equal(cutoff) {
+	if got := quotaExpiryAt("2027-01-01"); !got.Equal(cutoff) {
 		t.Fatalf("expiry = %v, want %v", got, cutoff)
 	}
-	quota := models.SubscriptionQuota{QuotaSchedule: models.QuotaSchedule{ExpiryDate: "2026-12-31", ResetCycle: "monthly"}}
+	quota := models.SubscriptionQuota{QuotaSchedule: models.QuotaSchedule{ExpiryDate: "2027-01-01", ResetCycle: "monthly"}}
 	if quotaExpired(quota, cutoff.Add(-time.Second)) || !quotaExpired(quota, cutoff) {
 		t.Fatal("incorrect local expiry boundary")
 	}
-	if got := nextQuotaReset(quota.QuotaSchedule, cutoff.Add(-time.Second)); got != cutoff.Unix() {
+	if got, _ := nextQuotaReset(quota.QuotaSchedule, cutoff.Add(-time.Second)); got != cutoff.Unix() {
 		t.Fatalf("monthly reset = %d, want %d", got, cutoff.Unix())
 	}
 }
@@ -142,8 +142,36 @@ func TestLegacyMonthlyResetUsesLocalMidnight(t *testing.T) {
 	}
 	want := time.Date(2027, 1, 1, 0, 0, 0, 0, time.Local).Unix()
 	for i := 0; i < 2; i++ {
-		if err := normalizeMonthlyReset(db, &quota); err != nil || quota.NextResetAt != want {
+		if err := normalizeQuotaReset(db, &quota); err != nil || quota.NextResetAt != want {
 			t.Fatalf("monthly boundary = %d, want %d: %v", quota.NextResetAt, want, err)
+		}
+	}
+}
+
+func TestLegacyDailyResetPreservesBeijingDateAcrossTimeZoneChanges(t *testing.T) {
+	originalLocation := time.Local
+	t.Cleanup(func() { time.Local = originalLocation })
+	beijing := time.FixedZone("UTC+08:00", 8*60*60)
+	db, _ := quotaTestDB(t)
+	quota := models.SubscriptionQuota{
+		SubscriptionID: 1,
+		NextResetAt:    time.Date(2027, 5, 1, 0, 0, 0, 0, beijing).Unix(),
+		QuotaSchedule:  models.QuotaSchedule{ResetCycle: "days", ResetDays: 7},
+	}
+	if err := db.Create(&quota).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, loc := range []*time.Location{time.UTC, time.FixedZone("UTC-07:00", -7*60*60), beijing} {
+		time.Local = loc
+		if err := normalizeQuotaReset(db, &quota); err != nil {
+			t.Fatal(err)
+		}
+		want := time.Date(2027, 5, 1, 0, 0, 0, 0, loc).Unix()
+		if quota.NextResetAt != want || quota.NextResetDate != "2027-05-01" {
+			t.Fatalf("%s: reset = %d on %s, want %d on 2027-05-01", loc, quota.NextResetAt, quota.NextResetDate, want)
+		}
+		if err := db.First(&quota, quota.SubscriptionID).Error; err != nil {
+			t.Fatal(err)
 		}
 	}
 }

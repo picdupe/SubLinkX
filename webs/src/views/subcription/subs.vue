@@ -55,7 +55,7 @@ function quotaBytes(amount: number | undefined, unit: number, minimum: number) {
 }
 
 const quotaExpiry = ref<string | null>(null)
-const quotaNextReset = ref(0)
+const quotaNextReset = ref('')
 const quotaExpired = ref(false)
 const quotaCycle = ref<'none' | 'monthly' | 'days'>('none')
 const quotaDays = ref<number>()
@@ -83,7 +83,7 @@ async function loadQuota() {
   quotaExpiry.value = data.quota.expiry_date || null
   quotaCycle.value = data.quota.reset_cycle || 'none'
   quotaDays.value = data.quota.reset_days || undefined
-  quotaNextReset.value = data.quota.next_reset_at || 0
+  quotaNextReset.value = data.next_reset_local || (data.quota.next_reset_at ? new Date(data.quota.next_reset_at * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '')
   quotaExpired.value = data.quota.expired
   quotaExhausted.value = data.quota.exhausted
   quotaRecovering.value = data.quota.recovering
@@ -109,7 +109,7 @@ async function changeQuota(action: () => Promise<unknown>) {
 function openQuota(id: number) {
   if (quotaBusy.value) return
   quotaSubscriptionID.value = id
-  quotaNextReset.value = 0
+  quotaNextReset.value = ''
   quotaExpired.value = false
   quotaExpiry.value = null
   quotaCycle.value = "none"
@@ -831,7 +831,7 @@ const clientradio = ref('1')
           <el-button type="warning" @click="recoverQuotaRestart(batch.id, batch.attempt, 'retry')">{{ t('subscriptions.retryXrayRestart') }}</el-button>
         </template>
       </div>
-      <p v-if="quotaNextReset">{{ t('subscriptions.nextReset', { date: new Date(quotaNextReset * 1000).toISOString().slice(0, 16).replace('T', ' ') }) }}</p>
+      <p v-if="quotaNextReset">{{ t('subscriptions.nextReset', { date: quotaNextReset }) }}</p>
       <el-alert v-if="quotaExpired" :title="t('subscriptions.subscriptionExpired')" type="warning" :closable="false" />
       <el-alert v-else-if="quotaRecovering" :title="t('subscriptions.quotaRecovering')" type="info" :closable="false" />
       <el-alert v-else-if="quotaExhausted" :title="t(quotaTrafficUnavailable ? 'subscriptions.quotaTrafficUnavailable' : 'subscriptions.quotaExhausted')"  type="warning" :closable="false" />

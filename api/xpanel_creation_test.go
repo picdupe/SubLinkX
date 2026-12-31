@@ -633,7 +633,8 @@ func TestXPanelCreationCancellationEndToEnd(t *testing.T) {
 			now := func() time.Time { return time.Unix(clockSecond.Load(), 0) }
 			if err := db.Model(&expired).Updates(map[string]any{
 				"expiry_blocked": false, "exhausted": true, "recovering": true,
-				"next_reset_at": start.Add(-time.Hour).Unix(),
+				"next_reset_at":   start.Add(-time.Hour).Unix(),
+				"next_reset_date": start.In(time.Local).Format(time.DateOnly),
 			}).Error; err != nil {
 				t.Fatal(err)
 			}

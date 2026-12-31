@@ -7,19 +7,21 @@ type QuotaSchedule struct {
 }
 
 type SubscriptionQuota struct {
-	QuotaSchedule           `gorm:"embedded"`
-	PanelExpiryManaged      bool   `json:"-"`
-	DisableCursor           string `gorm:"not null;default:''" json:"-"`
-	DisablePassFailed       bool   `gorm:"not null;default:false" json:"-"`
-	ExpiryMaintenanceCursor string `gorm:"not null;default:''" json:"-"`
-	ExpirySyncKey           string `gorm:"not null;default:''" json:"-"`
-	ExpirySyncCursor        string `gorm:"not null;default:''" json:"-"`
-	ExpirySyncPassFailed    bool   `gorm:"not null;default:false" json:"-"`
-	ExpirySyncError         string `gorm:"not null;default:''" json:"-"`
-	ExpiryBlocked           bool   `json:"expired"`
-	NextResetAt             int64  `json:"next_reset_at"`
-	CycleUpload             int64  `json:"-"`
-	CycleDownload           int64  `json:"-"`
+	QuotaSchedule             `gorm:"embedded"`
+	PanelExpiryManaged        bool   `json:"-"`
+	DisableCursor             string `gorm:"not null;default:''" json:"-"`
+	DisablePassFailed         bool   `gorm:"not null;default:false" json:"-"`
+	ExpiryMaintenanceCursor   string `gorm:"not null;default:''" json:"-"`
+	ExpiryMaintenanceDeadline int64  `gorm:"not null;default:0" json:"-"`
+	ExpirySyncKey             string `gorm:"not null;default:''" json:"-"`
+	ExpirySyncCursor          string `gorm:"not null;default:''" json:"-"`
+	ExpirySyncPassFailed      bool   `gorm:"not null;default:false" json:"-"`
+	ExpirySyncError           string `gorm:"not null;default:''" json:"-"`
+	ExpiryBlocked             bool   `json:"expired"`
+	NextResetDate             string `gorm:"not null;default:''" json:"-"`
+	NextResetAt               int64  `json:"next_reset_at"`
+	CycleUpload               int64  `json:"-"`
+	CycleDownload             int64  `json:"-"`
 
 	ActivationConfig   string `json:"-"`
 	Recovering         bool   `gorm:"not null;default:false" json:"recovering"`

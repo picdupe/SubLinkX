@@ -37,12 +37,35 @@ func validateQuotaSchedule(schedule *models.QuotaSchedule) error {
 	return nil
 }
 
+// quotaDayStart interprets the components of a UTC calendar date in the service
+// time zone. Work through offset intervals in chronological order so a skipped
+// midnight uses the first valid instant and a repeated midnight uses the first.
+func quotaDayStart(day time.Time) time.Time {
+	for start := day.Add(-48 * time.Hour).In(time.Local); ; {
+		_, offset := start.Zone()
+		_, end := start.ZoneBounds()
+		if !end.IsZero() && !end.After(start) {
+			// Go's extrapolated final offset interval can end one UTC day
+			// early in leap years. It remains in effect through year end.
+			end = time.Date(start.UTC().Year()+1, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		candidate := day.Add(-time.Duration(offset) * time.Second)
+		if candidate.Before(start) {
+			candidate = start
+		}
+		if end.IsZero() || candidate.Before(end) {
+			return candidate.In(time.Local)
+		}
+		start = end.In(time.Local)
+	}
+}
+
 func quotaExpiryAt(date string) time.Time {
-	day, err := time.ParseInLocation(time.DateOnly, date, time.Local)
+	day, err := time.Parse(time.DateOnly, date)
 	if err != nil {
 		return time.Time{}
 	}
-	return day.AddDate(0, 0, 1)
+	return quotaDayStart(day)
 }
 
 func quotaExpired(quota models.SubscriptionQuota, now time.Time) bool {
@@ -50,55 +73,72 @@ func quotaExpired(quota models.SubscriptionQuota, now time.Time) bool {
 	return !expiry.IsZero() && !now.Before(expiry)
 }
 
-func nextQuotaReset(schedule models.QuotaSchedule, from time.Time) int64 {
-	from = from.In(time.Local)
-	switch schedule.ResetCycle {
-	case "monthly":
-		return time.Date(from.Year(), from.Month()+1, 1, 0, 0, 0, 0, time.Local).Unix()
-	case "days":
-		return from.AddDate(0, 0, schedule.ResetDays).Unix()
-	default:
-		return 0
-	}
+func quotaCalendarDate(at time.Time) time.Time {
+	local := at.In(time.Local)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
 }
 
-func quotaResetAfter(quota models.SubscriptionQuota, now time.Time) int64 {
+func nextQuotaReset(schedule models.QuotaSchedule, from time.Time) (int64, string) {
+	day := quotaCalendarDate(from)
+	switch schedule.ResetCycle {
+	case "monthly":
+		day = time.Date(day.Year(), day.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+	case "days":
+		day = day.AddDate(0, 0, schedule.ResetDays)
+	default:
+		return 0, ""
+	}
+	return quotaDayStart(day).Unix(), day.Format(time.DateOnly)
+}
+
+func quotaResetAfter(quota models.SubscriptionQuota, now time.Time) (int64, string) {
 	if quota.ResetCycle == "days" && quota.ResetDays > 0 {
-		anchor := time.Unix(quota.NextResetAt, 0).In(time.Local)
-		current := now.In(time.Local)
-		// Compare calendar dates in UTC to avoid DST changing the day count.
-		date := func(t time.Time) time.Time {
-			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+		anchor, err := time.Parse(time.DateOnly, quota.NextResetDate)
+		if err != nil {
+			anchor = quotaCalendarDate(time.Unix(quota.NextResetAt, 0))
 		}
-		days := int(date(current).Sub(date(anchor)) / (24 * time.Hour))
+		current := quotaCalendarDate(now)
+		days := int(current.Sub(anchor) / (24 * time.Hour))
 		steps := max(1, days/quota.ResetDays)
-		next := anchor.AddDate(0, 0, steps*quota.ResetDays)
-		for !next.After(now) {
+		for {
+			day := anchor.AddDate(0, 0, steps*quota.ResetDays)
+			if next := quotaDayStart(day); next.After(now) {
+				return next.Unix(), day.Format(time.DateOnly)
+			}
 			steps++
-			next = anchor.AddDate(0, 0, steps*quota.ResetDays)
 		}
-		return next.Unix()
 	}
 	return nextQuotaReset(quota.QuotaSchedule, now)
 }
 
-// Older versions stored monthly boundaries at UTC midnight. Reinterpret
-// those boundaries as local calendar dates before checking for a rollover.
-func normalizeMonthlyReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
-	if quota.ResetCycle != "monthly" || quota.NextResetAt <= 0 {
+// Normalize saved reset dates before checking for a rollover.
+func normalizeQuotaReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
+	if quota.NextResetAt <= 0 {
 		return nil
 	}
-	old := time.Unix(quota.NextResetAt, 0).UTC()
-	if old.Day() != 1 || old.Hour() != 0 || old.Minute() != 0 || old.Second() != 0 {
+	if quota.ResetCycle != "days" && quota.ResetCycle != "monthly" {
 		return nil
 	}
-	local := time.Date(old.Year(), old.Month(), 1, 0, 0, 0, 0, time.Local).Unix()
-	if local == quota.NextResetAt {
+	date := quota.NextResetDate
+	if date == "" {
+		// Legacy schedules used Beijing calendar dates.
+		saved := time.Unix(quota.NextResetAt, 0).In(time.FixedZone("UTC+08:00", 8*60*60))
+		if quota.ResetCycle == "monthly" {
+			saved = time.Date(saved.Year(), saved.Month(), 1, 0, 0, 0, 0, saved.Location())
+		}
+		date = saved.Format(time.DateOnly)
+	}
+	day, err := time.Parse(time.DateOnly, date)
+	if err != nil {
+		return err
+	}
+	local := quotaDayStart(day).Unix()
+	if local == quota.NextResetAt && date == quota.NextResetDate {
 		return nil
 	}
 	result := db.Model(&models.SubscriptionQuota{}).
 		Where("subscription_id = ? AND next_reset_at = ?", quota.SubscriptionID, quota.NextResetAt).
-		Update("next_reset_at", local)
+		Updates(map[string]any{"next_reset_at": local, "next_reset_date": date})
 	if result.Error != nil {
 		return result.Error
 	}
@@ -106,6 +146,7 @@ func normalizeMonthlyReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
 		return db.First(quota, quota.SubscriptionID).Error
 	}
 	quota.NextResetAt = local
+	quota.NextResetDate = date
 	return nil
 }
 
@@ -126,9 +167,9 @@ func resetQuotaCycle(db *gorm.DB, quota *models.SubscriptionQuota, clients []mod
 	// Use the last saved counters before collecting a new sample. A delayed
 	// poll must not fold traffic from the new cycle into the baseline.
 	up, down := quotaTraffic(clients)
-	next := quotaResetAfter(*quota, now)
+	next, date := quotaResetAfter(*quota, now)
 	result := db.Model(&models.SubscriptionQuota{}).Where("subscription_id = ? AND next_reset_at = ?", quota.SubscriptionID, quota.NextResetAt).Updates(map[string]any{
-		"next_reset_at": next, "cycle_upload": up, "cycle_download": down,
+		"next_reset_at": next, "next_reset_date": date, "cycle_upload": up, "cycle_download": down,
 		"recovering": quota.Exhausted,
 	})
 	if result.Error != nil {
@@ -139,6 +180,7 @@ func resetQuotaCycle(db *gorm.DB, quota *models.SubscriptionQuota, clients []mod
 	}
 	quota.Recovering = quota.Exhausted
 	quota.NextResetAt = next
+	quota.NextResetDate = date
 	quota.CycleUpload, quota.CycleDownload = up, down
 	return nil
 }
@@ -174,15 +216,32 @@ func syncPanelClientExpiry(ctx context.Context, binding models.SubscriptionClien
 		return err
 	}
 	if saved.ExpiryWritePending && saved.ExpiryWriteValue != expiry {
-		return errors.New("X-Panel expiry write is awaiting confirmation for a different date")
+		if err := syncPanelClientExpiry(ctx, binding, saved.ExpiryWriteValue); err != nil {
+			return err
+		}
+		var current models.SubscriptionClientBinding
+		if err := models.DB.Where("uuid = ?", binding.UUID).First(&current).Error; err != nil {
+			return err
+		}
+		if current.ExpiryWritePending {
+			return errPanelExpiryUnconfirmed
+		}
+		return syncPanelClientExpiry(ctx, current, expiry)
 	}
 	confirm := func() error {
 		if !saved.ExpiryWritePending {
 			return nil
 		}
-		return models.DB.Model(&saved).Where("expiry_write_pending = ? AND expiry_write_value = ? AND expiry_write_attempt = ?", true, expiry, saved.ExpiryWriteAttempt).
+		result := models.DB.Model(&saved).Where("expiry_write_pending = ? AND expiry_write_value = ? AND expiry_write_attempt = ?", true, expiry, saved.ExpiryWriteAttempt).
 			Updates(map[string]any{"expiry_write_pending": false, "expiry_write_value": 0,
-				"config_revision": gorm.Expr("config_revision + 1"), "restart_pending": true}).Error
+				"config_revision": gorm.Expr("config_revision + 1"), "restart_pending": true})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("X-Panel expiry write state changed during confirmation")
+		}
+		return nil
 	}
 	client, err := xPanelGetClient(ctx, binding)
 	if errors.Is(err, errXPanelClientMissing) && binding.ProvisionPending {
@@ -282,13 +341,20 @@ func RecoverPanelExpiryWrite(c *gin.Context) {
 		return
 	}
 	var quota models.SubscriptionQuota
-	if err := models.DB.First(&quota, "subscription_id = ?", id).Error; err != nil || panelExpiryMillis(quota.ExpiryDate) != binding.ExpiryWriteValue {
+	if err := models.DB.First(&quota, "subscription_id = ?", id).Error; err != nil {
 		c.JSON(http.StatusConflict, gin.H{"msg": "Subscription expiry changed"})
 		return
 	}
 	// First try read-only confirmation. A network failure must not authorize a resend.
+	expiry := panelExpiryMillis(quota.ExpiryDate)
 	err = syncPanelClientExpiry(c.Request.Context(), binding, binding.ExpiryWriteValue)
 	if err == nil {
+		if expiry != binding.ExpiryWriteValue {
+			if err := syncPanelClientExpiry(c.Request.Context(), binding, expiry); err != nil {
+				c.JSON(http.StatusBadGateway, gin.H{"msg": err.Error()})
+				return
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{"code": "00000"})
 		return
 	}
@@ -302,7 +368,7 @@ func RecoverPanelExpiryWrite(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"msg": "Expiry recovery state changed"})
 		return
 	}
-	if err := syncPanelClientExpiry(c.Request.Context(), binding, panelExpiryMillis(quota.ExpiryDate)); err != nil {
+	if err := syncPanelClientExpiry(c.Request.Context(), binding, expiry); err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"msg": err.Error()})
 		return
 	}

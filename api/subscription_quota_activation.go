@@ -53,10 +53,11 @@ func advanceQuotaActivation(ctx context.Context, quota models.SubscriptionQuota,
 		return err
 	}
 	return models.DB.Transaction(func(tx *gorm.DB) error {
+		nextReset, resetDate := nextQuotaReset(config.Schedule, time.Now())
 		claim := tx.Model(&quota).Where("activation_config = ? AND exhausted = ?", quota.ActivationConfig, false).
 			Updates(map[string]any{"activation_config": "", "total_bytes": config.TotalBytes,
 				"expiry_date": config.Schedule.ExpiryDate, "panel_expiry_managed": config.Schedule.ExpiryDate != "", "reset_cycle": config.Schedule.ResetCycle,
-				"reset_days": config.Schedule.ResetDays, "next_reset_at": nextQuotaReset(config.Schedule, time.Now())})
+				"reset_days": config.Schedule.ResetDays, "next_reset_at": nextReset, "next_reset_date": resetDate})
 		if claim.Error != nil {
 			return claim.Error
 		}

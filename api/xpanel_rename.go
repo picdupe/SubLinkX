@@ -230,7 +230,7 @@ func saveRenameTraffic(id int, now func() time.Time, update func(*gorm.DB) *gorm
 			return err
 		}
 		if err == nil {
-			if err := normalizeMonthlyReset(tx, &quota); err != nil {
+			if err := normalizeQuotaReset(tx, &quota); err != nil {
 				return err
 			}
 		}

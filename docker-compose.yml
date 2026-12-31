@@ -13,5 +13,5 @@ services:
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
       ALLOWED_CLIENT_IPS: ${ALLOWED_CLIENT_IPS:-}
-      TZ: Asia/Shanghai
+      TZ: ${TZ:-}
     restart: unless-stopped

@@ -17,6 +17,8 @@ import (
 	"sublink/routers"
 	"sublink/settings"
 	"sublink/utils"
+	"time"
+	_ "time/tzdata"
 
 	"github.com/gin-gonic/gin"
 )
@@ -126,6 +128,13 @@ func main() {
 
 	if err := loadDotEnv(".env"); err != nil {
 		log.Fatalf("load .env: %v", err)
+	}
+	if zone := strings.TrimSpace(os.Getenv("TZ")); zone != "" {
+		location, err := time.LoadLocation(zone)
+		if err != nil {
+			log.Fatalf("invalid TZ %q: %v", zone, err)
+		}
+		time.Local = location
 	}
 	if err := models.ConfigInit(); err != nil {
 		log.Fatalf("initialize configuration: %v", err)

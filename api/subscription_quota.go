@@ -140,7 +140,7 @@ func refreshQuotaUsageWithClock(ctx context.Context, id int, manual bool, now fu
 	if err != nil {
 		return err
 	}
-	if err := normalizeMonthlyReset(models.DB, &quota); err != nil {
+	if err := normalizeQuotaReset(models.DB, &quota); err != nil {
 		return err
 	}
 	var clients []models.SubscriptionClientBinding
@@ -275,10 +275,11 @@ func syncQuotaClientExpiries(ctx context.Context, quota *models.SubscriptionQuot
 	for _, client := range ordered {
 		identities = append(identities, identity{client.UUID, client.PanelURL, client.InboundID})
 	}
+	expiry := panelExpiryMillis(quota.ExpiryDate)
 	encoded, _ := json.Marshal(struct {
-		Date    string
+		Expiry  int64
 		Clients []identity
-	}{quota.ExpiryDate, identities})
+	}{expiry, identities})
 	key := fmt.Sprintf("%x", sha256.Sum256(encoded))
 	if quota.ExpirySyncKey != key {
 		quota.ExpirySyncKey, quota.ExpirySyncCursor, quota.ExpirySyncError = key, "", ""
@@ -297,7 +298,7 @@ func syncQuotaClientExpiries(ctx context.Context, quota *models.SubscriptionQuot
 			break
 		}
 		clientCtx, cancel := context.WithTimeout(ctx, quotaDisableClientTimeout)
-		err := syncPanelClientExpiry(clientCtx, client, panelExpiryMillis(quota.ExpiryDate))
+		err := syncPanelClientExpiry(clientCtx, client, expiry)
 		cancel()
 		if err != nil {
 			quota.ExpirySyncPassFailed = true
@@ -332,6 +333,11 @@ func maintainExpiredQuotaClients(ctx context.Context, quota *models.Subscription
 	}
 	ordered := append([]models.SubscriptionClientBinding(nil), clients...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].UUID < ordered[j].UUID })
+	expiry := panelExpiryMillis(quota.ExpiryDate)
+	if quota.ExpiryMaintenanceDeadline != expiry {
+		quota.ExpiryMaintenanceDeadline = expiry
+		quota.ExpiryMaintenanceCursor = ""
+	}
 	start := sort.Search(len(ordered), func(i int) bool { return ordered[i].UUID > quota.ExpiryMaintenanceCursor })
 	if start == len(ordered) {
 		start = 0
@@ -341,7 +347,7 @@ func maintainExpiredQuotaClients(ctx context.Context, quota *models.Subscription
 	for _, client := range ordered[start:end] {
 		clientCtx, cancel := context.WithTimeout(ctx, quotaDisableClientTimeout)
 		if quota.PanelExpiryManaged || quota.ExpiryDate != "" {
-			result = errors.Join(result, syncPanelClientExpiry(clientCtx, client, panelExpiryMillis(quota.ExpiryDate)))
+			result = errors.Join(result, syncPanelClientExpiry(clientCtx, client, expiry))
 		}
 		result = errors.Join(result, collectExpiredQuotaTraffic(clientCtx, quota, []models.SubscriptionClientBinding{client}, now))
 		cancel()
@@ -353,7 +359,7 @@ func maintainExpiredQuotaClients(ctx context.Context, quota *models.Subscription
 		result = errors.Join(result, errQuotaDisablePending)
 	}
 	if err := models.DB.Model(&models.SubscriptionQuota{}).Where("subscription_id = ?", quota.SubscriptionID).
-		Update("expiry_maintenance_cursor", quota.ExpiryMaintenanceCursor).Error; err != nil {
+		Updates(map[string]any{"expiry_maintenance_cursor": quota.ExpiryMaintenanceCursor, "expiry_maintenance_deadline": expiry}).Error; err != nil {
 		return errors.Join(result, err)
 	}
 	return result
@@ -815,7 +821,19 @@ func SubscriptionQuotaGet(c *gin.Context) {
 		c.Status(http.StatusInternalServerError)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": gin.H{"quota": quota, "clients": views, "restart_batches": restarts, "usage_pending": quota.Provisioning || quota.ActivationConfig != ""}})
+	if err := normalizeQuotaReset(models.DB, &quota); err != nil {
+		c.Status(http.StatusInternalServerError)
+		return
+	}
+	nextResetLocal := ""
+	if quota.NextResetAt > 0 {
+		reset := time.Unix(quota.NextResetAt, 0).In(time.Local)
+		nextResetLocal = reset.Format("2006-01-02 15:04 (UTC-07:00)")
+		if zone := time.Local.String(); zone != "Local" {
+			nextResetLocal += " " + zone
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": gin.H{"quota": quota, "clients": views, "restart_batches": restarts, "usage_pending": quota.Provisioning || quota.ActivationConfig != "", "next_reset_local": nextResetLocal}})
 }
 
 func SubscriptionQuotaSet(c *gin.Context) {
@@ -872,7 +890,9 @@ func SubscriptionQuotaSet(c *gin.Context) {
 			updates["reset_cycle"] = req.Schedule.ResetCycle
 			updates["reset_days"] = req.Schedule.ResetDays
 			if quota.ResetCycle != req.Schedule.ResetCycle || quota.ResetDays != req.Schedule.ResetDays {
-				updates["next_reset_at"] = nextQuotaReset(*req.Schedule, time.Now())
+				next, date := nextQuotaReset(*req.Schedule, time.Now())
+				updates["next_reset_at"] = next
+				updates["next_reset_date"] = date
 			}
 		}
 		if quota.ActivationConfig != "" {

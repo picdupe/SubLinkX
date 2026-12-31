@@ -126,7 +126,7 @@ func prepareXPanelProvision(ctx context.Context, sub models.Subcription, raw str
 		}
 		quota.QuotaSchedule = *req.Schedule
 		quota.PanelExpiryManaged = req.Schedule.ExpiryDate != ""
-		quota.NextResetAt = nextQuotaReset(*req.Schedule, time.Now())
+		quota.NextResetAt, quota.NextResetDate = nextQuotaReset(*req.Schedule, time.Now())
 	}
 	clients, err := prepareMissingXPanelBindings(ctx, sub, nil)
 	if err != nil {
