@@ -863,10 +863,10 @@ const clientradio = ref('1')
             <template v-else>{{ row.email }}</template>
           </template>
         </el-table-column>
-        <el-table-column v-if="quotaCycle !== 'none'" :label="t('subscriptions.cycleTraffic')" width="88" align="center" header-align="left">
+        <el-table-column v-if="quotaCycle !== 'none'" :label="t('subscriptions.cycleTraffic')" width="120" class-name="quota-usage-cell" align="center" header-align="left">
           <template #default="{ row }">{{ formatUsage(row.cycle_usage_bytes ?? 0) }}</template>
         </el-table-column>
-        <el-table-column :label="t('subscriptions.totalTraffic')" width="88" align="center" header-align="left">
+        <el-table-column :label="t('subscriptions.totalTraffic')" width="120" class-name="quota-usage-cell" align="center" header-align="left">
           <template #default="{ row }">{{ formatUsage(row.upload + row.download) }}</template>
         </el-table-column>
       </el-table>
@@ -1113,6 +1113,10 @@ const clientradio = ref('1')
 </template>
 
 <style scoped>
+.quota-client-table :deep(td.quota-usage-cell .cell) {
+  white-space: nowrap;
+}
+
 .quota-client-table :deep(.cell) {
   padding-inline: 16px;
 }
