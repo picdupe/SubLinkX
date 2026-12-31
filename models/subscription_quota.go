@@ -69,6 +69,9 @@ type SubscriptionClientBinding struct {
 	Token                  string `json:"-"`
 	Upload                 int64  `json:"upload"`
 	Download               int64  `json:"download"`
+	ClientCycleUpload      int64  `gorm:"not null;default:0" json:"-"`
+	ClientCycleDownload    int64  `gorm:"not null;default:0" json:"-"`
+	ClientCycleKnown       bool   `gorm:"not null;default:false" json:"-"`
 	PanelSampleInitialized bool   `gorm:"not null;default:false" json:"-"`
 	PanelAllTimeKnown      bool   `gorm:"not null;default:false" json:"-"`
 	LastPanelUpload        int64  `gorm:"not null;default:0" json:"-"`

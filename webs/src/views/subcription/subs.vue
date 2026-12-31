@@ -835,7 +835,7 @@ const clientradio = ref('1')
       <el-alert v-if="quotaExpired" :title="t('subscriptions.subscriptionExpired')" type="warning" :closable="false" />
       <el-alert v-else-if="quotaRecovering" :title="t('subscriptions.quotaRecovering')" type="info" :closable="false" />
       <el-alert v-else-if="quotaExhausted" :title="t(quotaTrafficUnavailable ? 'subscriptions.quotaTrafficUnavailable' : 'subscriptions.quotaExhausted')"  type="warning" :closable="false" />
-      <el-table :data="quotaClients" row-key="uuid">
+      <el-table :key="quotaCycle === 'none' ? 'cumulative-only' : 'with-cycle'" class="quota-client-table" :data="quotaClients" row-key="uuid">
         <el-table-column :label="t('subscriptions.client')" min-width="230">
           <template #default="{ row }">
             <template v-if="row.source_uuid">
@@ -863,7 +863,10 @@ const clientradio = ref('1')
             <template v-else>{{ row.email }}</template>
           </template>
         </el-table-column>
-        <el-table-column :label="t('subscriptions.usedTraffic')" min-width="130">
+        <el-table-column v-if="quotaCycle !== 'none'" :label="t('subscriptions.cycleTraffic')" width="88" align="center" header-align="left">
+          <template #default="{ row }">{{ formatUsage(row.cycle_usage_bytes ?? 0) }}</template>
+        </el-table-column>
+        <el-table-column :label="t('subscriptions.totalTraffic')" width="88" align="center" header-align="left">
           <template #default="{ row }">{{ formatUsage(row.upload + row.download) }}</template>
         </el-table-column>
       </el-table>
@@ -1110,6 +1113,10 @@ const clientradio = ref('1')
 </template>
 
 <style scoped>
+.quota-client-table :deep(.cell) {
+  padding-inline: 16px;
+}
+
 .quota-settings-row {
   display: flex;
   flex-wrap: wrap;

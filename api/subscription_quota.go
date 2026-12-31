@@ -719,6 +719,7 @@ func StartSubscriptionQuotaMonitor() {
 }
 
 type quotaClientView struct {
+	CycleUsageBytes *int64 `json:"cycle_usage_bytes"`
 	models.SubscriptionClientBinding
 	NodeName  string `json:"node_name"`
 	RouteName string `json:"route_name"`
@@ -824,6 +825,15 @@ func SubscriptionQuotaGet(c *gin.Context) {
 	if err := normalizeQuotaReset(models.DB, &quota); err != nil {
 		c.Status(http.StatusInternalServerError)
 		return
+	}
+	for i := range views {
+		client := &views[i]
+		// Older resets kept only subscription totals, so the individual
+		// baselines become available at the next reset.
+		if client.ClientCycleKnown || (quota.CycleUpload == 0 && quota.CycleDownload == 0) {
+			usage := saturatedAdd(max(0, client.Upload-client.ClientCycleUpload), max(0, client.Download-client.ClientCycleDownload))
+			client.CycleUsageBytes = &usage
+		}
 	}
 	nextResetLocal := ""
 	if quota.NextResetAt > 0 {

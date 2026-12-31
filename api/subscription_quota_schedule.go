@@ -168,14 +168,35 @@ func resetQuotaCycle(db *gorm.DB, quota *models.SubscriptionQuota, clients []mod
 	// poll must not fold traffic from the new cycle into the baseline.
 	up, down := quotaTraffic(clients)
 	next, date := quotaResetAfter(*quota, now)
-	result := db.Model(&models.SubscriptionQuota{}).Where("subscription_id = ? AND next_reset_at = ?", quota.SubscriptionID, quota.NextResetAt).Updates(map[string]any{
-		"next_reset_at": next, "next_reset_date": date, "cycle_upload": up, "cycle_download": down,
-		"recovering": quota.Exhausted,
+	var updated bool
+	err := db.Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&models.SubscriptionQuota{}).Where("subscription_id = ? AND next_reset_at = ?", quota.SubscriptionID, quota.NextResetAt).Updates(map[string]any{
+			"next_reset_at": next, "next_reset_date": date, "cycle_upload": up, "cycle_download": down,
+			"recovering": quota.Exhausted,
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		updated = result.RowsAffected == 1
+		if !updated {
+			return nil
+		}
+		for _, client := range clients {
+			if client.ProvisionPending {
+				continue
+			}
+			if err := tx.Model(&models.SubscriptionClientBinding{}).
+				Where("subscription_id = ? AND uuid = ?", quota.SubscriptionID, client.UUID).
+				Updates(map[string]any{"client_cycle_upload": client.Upload, "client_cycle_download": client.Download, "client_cycle_known": true}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	})
-	if result.Error != nil {
-		return result.Error
+	if err != nil {
+		return err
 	}
-	if result.RowsAffected == 0 {
+	if !updated {
 		return db.First(quota, quota.SubscriptionID).Error
 	}
 	quota.Recovering = quota.Exhausted

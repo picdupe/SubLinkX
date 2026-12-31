@@ -203,6 +203,8 @@ func prepareMissingXPanelBindings(ctx context.Context, sub models.Subcription, e
 			binding.SourceUUID = source
 			binding.RelayRouteID = entry.routeID
 			binding.TrafficMultiplier = entry.multiplier
+			// A dedicated UUID starts with zero usage, even mid-cycle.
+			binding.ClientCycleKnown = true
 			clients = append(clients, binding)
 		}
 	}
