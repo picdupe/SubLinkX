@@ -61,6 +61,11 @@ type SubscriptionClientBinding struct {
 	InboundID              int    `json:"inbound_id,omitempty"`
 	RelayRouteID           uint   `gorm:"not null;default:0" json:"relay_route_id"`
 	TrafficMultiplier      int    `gorm:"not null;default:1" json:"traffic_multiplier"`
+	RateAccounting         bool   `gorm:"not null;default:false" json:"-"`
+	RateStartUpload        int64  `gorm:"not null;default:0" json:"-"`
+	RateStartDownload      int64  `gorm:"not null;default:0" json:"-"`
+	RateSettledUpload      int64  `gorm:"not null;default:0" json:"-"`
+	RateSettledDownload    int64  `gorm:"not null;default:0" json:"-"`
 	SourceUUID             string `json:"source_uuid,omitempty"`
 	UUID                   string `gorm:"primaryKey" json:"uuid"`
 	SubscriptionID         int    `gorm:"index;not null" json:"-"`

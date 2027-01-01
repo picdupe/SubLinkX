@@ -73,6 +73,18 @@ const quotaProvisioning = ref(false)
 const quotaTrafficUnavailable = ref(false)
 const quotaRestarts = ref<{ id: number; panel_url: string; state: string; attempt: number; recoverable: boolean }[]>([])
 const quotaClients = ref<QuotaClient[]>([])
+const quotaUsageSummary = ref<{ total: number; cycle: number } | null>(null)
+const quotaRows = computed(() => {
+  const summary = quotaUsageSummary.value
+  if (!summary) return quotaClients.value
+  return [{
+    uuid: 'quota-usage-summary',
+    isSummary: true,
+    upload: summary.total,
+    download: 0,
+    cycle_usage_bytes: summary.cycle,
+  }, ...quotaClients.value]
+})
 const quotaPath = () => `/api/v1/subcription/${quotaSubscriptionID.value}/quota`
 
 async function loadQuota() {
@@ -91,6 +103,9 @@ async function loadQuota() {
   quotaTrafficUnavailable.value = data.quota.traffic_unavailable
   quotaRestarts.value = data.restart_batches || []
   quotaClients.value = data.clients || []
+  quotaUsageSummary.value = typeof data.total_usage_bytes === 'number' && typeof data.cycle_usage_bytes === 'number'
+    ? { total: data.total_usage_bytes, cycle: data.cycle_usage_bytes }
+    : null
 }
 
 async function changeQuota(action: () => Promise<unknown>) {
@@ -122,6 +137,7 @@ function openQuota(id: number) {
   quotaTrafficUnavailable.value = false
   quotaRestarts.value = []
   quotaClients.value = []
+  quotaUsageSummary.value = null
   quotaVisible.value = true
   void changeQuota(() => Promise.resolve())
 }
@@ -835,10 +851,11 @@ const clientradio = ref('1')
       <el-alert v-if="quotaExpired" :title="t('subscriptions.subscriptionExpired')" type="warning" :closable="false" />
       <el-alert v-else-if="quotaRecovering" :title="t('subscriptions.quotaRecovering')" type="info" :closable="false" />
       <el-alert v-else-if="quotaExhausted" :title="t(quotaTrafficUnavailable ? 'subscriptions.quotaTrafficUnavailable' : 'subscriptions.quotaExhausted')"  type="warning" :closable="false" />
-      <el-table :key="quotaCycle === 'none' ? 'cumulative-only' : 'with-cycle'" class="quota-client-table" :data="quotaClients" row-key="uuid">
+      <el-table :key="quotaCycle === 'none' ? 'cumulative-only' : 'with-cycle'" class="quota-client-table" :data="quotaRows" row-key="uuid">
         <el-table-column :label="t('subscriptions.client')" min-width="230">
           <template #default="{ row }">
-            <template v-if="row.source_uuid">
+            <template v-if="row.isSummary">{{ t('subscriptions.usageSummary') }}</template>
+            <template v-else-if="row.source_uuid">
               <div>{{ row.node_name || row.source_uuid }} · {{ row.relay_route_id ? `Relay (${row.route_name || ('#' + row.relay_route_id)})` : 'Direct' }}</div>
               <div class="quota-client-identifier">{{ row.email }}</div>
               <div v-if="row.expiry_write_pending">

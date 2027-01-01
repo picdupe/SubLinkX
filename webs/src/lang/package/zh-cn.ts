@@ -157,6 +157,7 @@ export default {
     monthlyReset: "每月 1 日",
     daysReset: "每 N 天",
     resetDays: "重置间隔（天）",
+    usageSummary: "全部客户端",
     totalTraffic: "累计用量",
     cycleTraffic: "本期用量",
     refreshUsage: "刷新用量",

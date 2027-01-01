@@ -168,9 +168,15 @@ func refreshQuotaUsageWithClock(ctx context.Context, id int, manual bool, now fu
 		// final counters or syncing expiry for clients on other panels.
 		return errors.Join(expiryDisableErr, maintainExpiredQuotaClients(ctx, &quota, clients, now))
 	}
-	if !alreadyExpired && quota.Exhausted && !quota.Recovering && !quota.TrafficUnavailable &&
-		!manual && quota.DisableCursor != "" {
-		return disableQuotaClients(ctx, clients)
+	if quota.Exhausted && !quota.Recovering && !quota.TrafficUnavailable {
+		_, up, down, err := quotaUsage(models.DB, quota, clients)
+		if err != nil {
+			return err
+		}
+		quota.Recovering = quota.TotalBytes <= 0 || saturatedAdd(up, down) < quota.TotalBytes
+		if !quota.Recovering && !manual && quota.DisableCursor != "" {
+			return disableQuotaClients(ctx, clients)
+		}
 	}
 	var expirySyncErr error
 	if quota.PanelExpiryManaged || quota.ExpiryDate != "" {
@@ -227,16 +233,23 @@ func refreshQuotaUsageWithClock(ctx context.Context, id int, manual bool, now fu
 			continue
 		}
 		client.TrafficFailures = 0
-		applyPanelTraffic(client, traffic)
-		if err := models.DB.Model(client).Select(panelTrafficColumns).Updates(client).Error; err != nil {
+		if err := saveQuotaClientTraffic(client, traffic); err != nil {
 			return err
 		}
 		if quotaExpired(quota, now()) {
 			return expireQuotaClients(ctx, quota, clients)
 		}
 	}
-	up, down := quotaTraffic(clients)
-	usage := saturatedAdd(max(0, up-quota.CycleUpload), max(0, down-quota.CycleDownload))
+	// Reload baselines changed during rollover, rename, or legacy refresh.
+	var accountingClients []models.SubscriptionClientBinding
+	if err := models.DB.Where("subscription_id = ?", id).Find(&accountingClients).Error; err != nil {
+		return err
+	}
+	_, up, down, err := quotaUsage(models.DB, quota, accountingClients)
+	if err != nil {
+		return err
+	}
+	usage := saturatedAdd(up, down)
 	if quota.TotalBytes > 0 && usage >= quota.TotalBytes {
 		if err := models.DB.Model(&quota).Updates(map[string]any{"exhausted": true, "recovering": false, "traffic_unavailable": false}).Error; err != nil {
 			return err
@@ -394,8 +407,7 @@ func collectExpiredQuotaTraffic(ctx context.Context, quota *models.SubscriptionQ
 				return errors.Join(result, err)
 			}
 		}
-		applyPanelTraffic(client, traffic)
-		if err := models.DB.Model(client).Select(panelTrafficColumns).Updates(client).Error; err != nil {
+		if err := saveQuotaClientTraffic(client, traffic); err != nil {
 			result = errors.Join(result, err)
 		}
 	}
@@ -796,12 +808,25 @@ func SubscriptionQuotaGet(c *gin.Context) {
 		return
 	}
 	quota := models.SubscriptionQuota{SubscriptionID: id}
-	if err := models.DB.First(&quota, "subscription_id = ?", id).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		c.Status(http.StatusInternalServerError)
-		return
-	}
 	var clients []models.SubscriptionClientBinding
-	if err := models.DB.Where("subscription_id = ?", id).Order("uuid").Find(&clients).Error; err != nil {
+	var totalUsage, up, down int64
+	err = models.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&quota, "subscription_id = ?", id).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		resetAt, resetDate, err := quotaResetBoundary(quota)
+		if err != nil {
+			return err
+		}
+		quota.NextResetAt, quota.NextResetDate = resetAt, resetDate
+		if err := tx.Where("subscription_id = ?", id).Order("uuid").Find(&clients).Error; err != nil {
+			return err
+		}
+		var usageErr error
+		totalUsage, up, down, usageErr = quotaUsage(tx, quota, clients)
+		return usageErr
+	})
+	if err != nil {
 		c.Status(http.StatusInternalServerError)
 		return
 	}
@@ -822,10 +847,6 @@ func SubscriptionQuotaGet(c *gin.Context) {
 		c.Status(http.StatusInternalServerError)
 		return
 	}
-	if err := normalizeQuotaReset(models.DB, &quota); err != nil {
-		c.Status(http.StatusInternalServerError)
-		return
-	}
 	for i := range views {
 		client := &views[i]
 		// Older resets kept only subscription totals, so the individual
@@ -835,6 +856,7 @@ func SubscriptionQuotaGet(c *gin.Context) {
 			client.CycleUsageBytes = &usage
 		}
 	}
+	cycleUsage := saturatedAdd(up, down)
 	nextResetLocal := ""
 	if quota.NextResetAt > 0 {
 		reset := time.Unix(quota.NextResetAt, 0).In(time.Local)
@@ -843,7 +865,7 @@ func SubscriptionQuotaGet(c *gin.Context) {
 			nextResetLocal += " " + zone
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": gin.H{"quota": quota, "clients": views, "restart_batches": restarts, "usage_pending": quota.Provisioning || quota.ActivationConfig != "", "next_reset_local": nextResetLocal}})
+	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": gin.H{"quota": quota, "clients": views, "restart_batches": restarts, "usage_pending": quota.Provisioning || quota.ActivationConfig != "", "next_reset_local": nextResetLocal, "total_usage_bytes": totalUsage, "cycle_usage_bytes": cycleUsage}})
 }
 
 func SubscriptionQuotaSet(c *gin.Context) {
@@ -1049,8 +1071,6 @@ func subscriptionQuotaInfoFrom(db *gorm.DB, id int) string {
 	}
 	aggregate := traffic{total: quota.TotalBytes}
 	for _, client := range clients {
-		aggregate.up = saturatedAdd(aggregate.up, weightedTraffic(client.Upload, client.TrafficMultiplier))
-		aggregate.down = saturatedAdd(aggregate.down, weightedTraffic(client.Download, client.TrafficMultiplier))
 		candidate := traffic{up: client.Upload, down: client.Download, total: client.Total, expiry: client.Expiry / 1000}
 		if client.PanelSampleInitialized {
 			candidate.up, candidate.down = client.LastPanelUpload, client.LastPanelDownload
@@ -1062,8 +1082,11 @@ func subscriptionQuotaInfoFrom(db *gorm.DB, id int) string {
 			best = candidate
 		}
 	}
-	aggregate.up = max(0, aggregate.up-quota.CycleUpload)
-	aggregate.down = max(0, aggregate.down-quota.CycleDownload)
+	_, up, down, err := quotaUsage(db, quota, clients)
+	if err != nil {
+		return ""
+	}
+	aggregate.up, aggregate.down = up, down
 	if quota.Exhausted && !quota.TrafficUnavailable && aggregate.total <= 0 {
 		aggregate.total = max(1, saturatedAdd(aggregate.up, aggregate.down))
 	}

@@ -157,6 +157,7 @@ export default {
     monthlyReset: "First day of each month",
     daysReset: "Every N days",
     resetDays: "Reset interval (days)",
+    usageSummary: "All clients",
     totalTraffic: "Cumulative usage",
     cycleTraffic: "Current cycle usage",
     refreshUsage: "Refresh usage",

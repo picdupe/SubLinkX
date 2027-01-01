@@ -111,13 +111,9 @@ func quotaResetAfter(quota models.SubscriptionQuota, now time.Time) (int64, stri
 	return nextQuotaReset(quota.QuotaSchedule, now)
 }
 
-// Normalize saved reset dates before checking for a rollover.
-func normalizeQuotaReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
-	if quota.NextResetAt <= 0 {
-		return nil
-	}
-	if quota.ResetCycle != "days" && quota.ResetCycle != "monthly" {
-		return nil
+func quotaResetBoundary(quota models.SubscriptionQuota) (int64, string, error) {
+	if quota.NextResetAt <= 0 || (quota.ResetCycle != "days" && quota.ResetCycle != "monthly") {
+		return quota.NextResetAt, quota.NextResetDate, nil
 	}
 	date := quota.NextResetDate
 	if date == "" {
@@ -130,9 +126,17 @@ func normalizeQuotaReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
 	}
 	day, err := time.Parse(time.DateOnly, date)
 	if err != nil {
+		return 0, "", err
+	}
+	return quotaDayStart(day).Unix(), date, nil
+}
+
+// Normalize saved reset dates before checking for a rollover.
+func normalizeQuotaReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
+	local, date, err := quotaResetBoundary(*quota)
+	if err != nil {
 		return err
 	}
-	local := quotaDayStart(day).Unix()
 	if local == quota.NextResetAt && date == quota.NextResetDate {
 		return nil
 	}
@@ -150,14 +154,74 @@ func normalizeQuotaReset(db *gorm.DB, quota *models.SubscriptionQuota) error {
 	return nil
 }
 
-func quotaTraffic(clients []models.SubscriptionClientBinding) (up, down int64) {
+func billedClientTraffic(client models.SubscriptionClientBinding, rate int) (up, down int64) {
+	if client.RelayRouteID == 0 {
+		return client.Upload, client.Download
+	}
+	if !client.RateAccounting {
+		// Existing bindings were billed at their saved rate before migration.
+		rate = max(1, client.TrafficMultiplier)
+	}
+	return saturatedAdd(client.RateSettledUpload, weightedTraffic(max(0, client.Upload-client.RateStartUpload), rate)),
+		saturatedAdd(client.RateSettledDownload, weightedTraffic(max(0, client.Download-client.RateStartDownload), rate))
+}
+
+func settleRelayRateChange(tx *gorm.DB, route models.RelayRoute) error {
+	var clients []models.SubscriptionClientBinding
+	if err := tx.Where("relay_route_id = ?", route.ID).Find(&clients).Error; err != nil {
+		return err
+	}
 	for _, client := range clients {
-		if !client.ProvisionPending {
-			up = saturatedAdd(up, weightedTraffic(client.Upload, client.TrafficMultiplier))
-			down = saturatedAdd(down, weightedTraffic(client.Download, client.TrafficMultiplier))
+		up, down := billedClientTraffic(client, max(1, route.TrafficMultiplier))
+		if err := tx.Model(&client).Updates(map[string]any{
+			"rate_accounting":   true,
+			"rate_start_upload": client.Upload, "rate_start_download": client.Download,
+			"rate_settled_upload": up, "rate_settled_download": down,
+		}).Error; err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func billedQuotaTraffic(db *gorm.DB, clients []models.SubscriptionClientBinding) (up, down int64, err error) {
+	var routeIDs []uint
+	for _, client := range clients {
+		if !client.ProvisionPending && client.RelayRouteID != 0 {
+			routeIDs = append(routeIDs, client.RelayRouteID)
+		}
+	}
+	rates := make(map[uint]int)
+	if len(routeIDs) > 0 {
+		var routes []models.RelayRoute
+		if err = db.Unscoped().Select("id", "traffic_multiplier").Where("id IN ?", routeIDs).Find(&routes).Error; err != nil {
+			return
+		}
+		for _, route := range routes {
+			rates[route.ID] = max(1, route.TrafficMultiplier)
+		}
+	}
+	for _, client := range clients {
+		if client.ProvisionPending {
+			continue
+		}
+		rate := rates[client.RelayRouteID]
+		if rate == 0 {
+			rate = max(1, client.TrafficMultiplier)
+		}
+		clientUp, clientDown := billedClientTraffic(client, rate)
+		up = saturatedAdd(up, clientUp)
+		down = saturatedAdd(down, clientDown)
+	}
 	return
+}
+
+func quotaUsage(db *gorm.DB, quota models.SubscriptionQuota, clients []models.SubscriptionClientBinding) (total, cycleUp, cycleDown int64, err error) {
+	up, down, err := billedQuotaTraffic(db, clients)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return saturatedAdd(up, down), max(0, up-quota.CycleUpload), max(0, down-quota.CycleDownload), nil
 }
 
 func resetQuotaCycle(db *gorm.DB, quota *models.SubscriptionQuota, clients []models.SubscriptionClientBinding, now time.Time) error {
@@ -166,10 +230,18 @@ func resetQuotaCycle(db *gorm.DB, quota *models.SubscriptionQuota, clients []mod
 	}
 	// Use the last saved counters before collecting a new sample. A delayed
 	// poll must not fold traffic from the new cycle into the baseline.
-	up, down := quotaTraffic(clients)
 	next, date := quotaResetAfter(*quota, now)
 	var updated bool
+	var up, down int64
 	err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		if err := tx.Where("subscription_id = ?", quota.SubscriptionID).Find(&clients).Error; err != nil {
+			return err
+		}
+		up, down, err = billedQuotaTraffic(tx, clients)
+		if err != nil {
+			return err
+		}
 		result := tx.Model(&models.SubscriptionQuota{}).Where("subscription_id = ? AND next_reset_at = ?", quota.SubscriptionID, quota.NextResetAt).Updates(map[string]any{
 			"next_reset_at": next, "next_reset_date": date, "cycle_upload": up, "cycle_download": down,
 			"recovering": quota.Exhausted,

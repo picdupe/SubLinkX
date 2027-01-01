@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -413,6 +415,17 @@ func RelayRouteUpdate(c *gin.Context) {
 		return
 	}
 	route.ID, route.CreatedAt = existing.ID, existing.CreatedAt
+	originalRate := existing.TrafficMultiplier
+	var samples map[string]relayRateSample
+	if req.TrafficMultiplier != nil && route.TrafficMultiplier != originalRate {
+		var release func()
+		samples, release, err = sampleRelayClientsBeforeRateChange(c.Request.Context(), existing.ID)
+		if err != nil {
+			relayError(c, http.StatusConflict, err)
+			return
+		}
+		defer release()
+	}
 	var revision models.RelayConfigRevision
 	var task models.RelayConfigTask
 	actorID := relayActorID(c)
@@ -420,8 +433,21 @@ func RelayRouteUpdate(c *gin.Context) {
 		if err := ensureRelayLandingNode(tx, route.LandingNodeID); err != nil {
 			return err
 		}
+		if err := tx.First(&existing, existing.ID).Error; err != nil {
+			return err
+		}
 		if req.TrafficMultiplier == nil {
 			route.TrafficMultiplier = existing.TrafficMultiplier
+		} else if route.TrafficMultiplier != existing.TrafficMultiplier {
+			if samples == nil || existing.TrafficMultiplier != originalRate {
+				return errors.New("relay traffic multiplier changed while preparing the update")
+			}
+			if err := applyRelayRateSamples(tx, existing.ID, samples); err != nil {
+				return err
+			}
+			if err := settleRelayRateChange(tx, existing); err != nil {
+				return err
+			}
 		}
 		if err := tx.Model(&existing).Select("Name", "RelayServerID", "LandingNodeID", "Protocol", "ListenAddress", "ListenPort", "Enabled", "PublishEnabled", "Priority", "Description", "TrafficMultiplier").Updates(&route).Error; err != nil {
 			return err
@@ -440,6 +466,138 @@ func RelayRouteUpdate(c *gin.Context) {
 	recordRelayAdminEvent(c, route.RelayServerID, "route_updated", fmt.Sprintf("route_id=%d", route.ID))
 	recordRelayAdminEvent(c, route.RelayServerID, "config_queued", fmt.Sprintf("revision=%d task_id=%s", revision.Revision, task.TaskID))
 	c.JSON(http.StatusOK, gin.H{"code": "00000", "data": route, "msg": "updated"})
+}
+
+var errRelayRateSampleCrossedReset = errors.New("a relay traffic request crossed the quota reset time; retry the rate change")
+
+type relayRateSample struct {
+	startedAt time.Time
+	traffic   panelTraffic
+	at        time.Time
+}
+
+func (sample relayRateSample) crossesReset(quota models.SubscriptionQuota) bool {
+	if quota.NextResetAt <= 0 || (quota.ResetCycle != "monthly" && quota.ResetCycle != "days") {
+		return false
+	}
+	resetAt := quota.NextResetAt
+	if !sample.startedAt.Before(time.Unix(resetAt, 0)) {
+		// The worker may not have persisted a previous rollover yet.
+		resetAt, _ = quotaResetAfter(quota, sample.startedAt)
+	}
+	return resetAt > 0 && !sample.at.Before(time.Unix(resetAt, 0))
+}
+
+func sampleRelayTrafficAtReset(quota models.SubscriptionQuota, read func() (relayRateSample, error)) (relayRateSample, error) {
+	sample, err := read()
+	if err != nil || !sample.crossesReset(quota) {
+		return sample, err
+	}
+	return read()
+}
+
+// Hold the same quota locks as background sampling until the switch commits.
+func sampleRelayClientsBeforeRateChange(ctx context.Context, routeID uint) (map[string]relayRateSample, func(), error) {
+	var clients []models.SubscriptionClientBinding
+	query := func() error {
+		return models.DB.Where("relay_route_id = ? AND provision_pending = ?", routeID, false).Find(&clients).Error
+	}
+	if err := query(); err != nil {
+		return nil, nil, err
+	}
+	stripes := make(map[uint]bool)
+	var ordered []int
+	for _, client := range clients {
+		stripe := uint(client.SubscriptionID) % uint(len(quotaLocks))
+		if !stripes[stripe] {
+			stripes[stripe] = true
+			ordered = append(ordered, int(stripe))
+		}
+	}
+	sort.Ints(ordered)
+	for _, stripe := range ordered {
+		quotaLocks[stripe].Lock()
+	}
+	release := func() {
+		for i := len(ordered) - 1; i >= 0; i-- {
+			quotaLocks[ordered[i]].Unlock()
+		}
+	}
+	if err := query(); err != nil {
+		release()
+		return nil, nil, err
+	}
+	samples := make(map[string]relayRateSample, len(clients))
+	for _, client := range clients {
+		if !stripes[uint(client.SubscriptionID)%uint(len(quotaLocks))] {
+			release()
+			return nil, nil, errors.New("relay clients changed while preparing the rate update")
+		}
+		var quota models.SubscriptionQuota
+		if err := models.DB.First(&quota, client.SubscriptionID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			release()
+			return nil, nil, err
+		}
+		resetAt, resetDate, err := quotaResetBoundary(quota)
+		if err != nil {
+			release()
+			return nil, nil, err
+		}
+		quota.NextResetAt, quota.NextResetDate = resetAt, resetDate
+		sample, err := sampleRelayTrafficAtReset(quota, func() (relayRateSample, error) {
+			startedAt := time.Now()
+			traffic, err := readPanelTraffic(ctx, client)
+			return relayRateSample{traffic: traffic, startedAt: startedAt, at: time.Now()}, err
+		})
+		if err != nil {
+			release()
+			return nil, nil, fmt.Errorf("sample relay client %s before changing rate: %w", client.UUID, err)
+		}
+		samples[client.UUID] = sample
+	}
+	return samples, release, nil
+}
+
+func applyRelayRateSamples(tx *gorm.DB, routeID uint, samples map[string]relayRateSample) error {
+	var clients []models.SubscriptionClientBinding
+	if err := tx.Where("relay_route_id = ? AND provision_pending = ?", routeID, false).Find(&clients).Error; err != nil {
+		return err
+	}
+	if len(clients) != len(samples) {
+		return errors.New("relay clients changed while preparing the rate update")
+	}
+	sort.SliceStable(clients, func(i, j int) bool {
+		return samples[clients[i].UUID].at.Before(samples[clients[j].UUID].at)
+	})
+	for _, client := range clients {
+		sample, ok := samples[client.UUID]
+		if !ok {
+			return errors.New("relay clients changed while preparing the rate update")
+		}
+		var quota models.SubscriptionQuota
+		err := tx.First(&quota, client.SubscriptionID).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil {
+			if err := normalizeQuotaReset(tx, &quota); err != nil {
+				return err
+			}
+			if sample.crossesReset(quota) {
+				return errRelayRateSampleCrossedReset
+			}
+			if err := resetQuotaCycle(tx, &quota, nil, sample.at); err != nil {
+				return err
+			}
+		}
+		applyPanelTraffic(&client, sample.traffic)
+		updates := panelTrafficUpdates(client)
+		addLegacyCycleBaseline(updates, quota)
+		if err := tx.Model(&client).Updates(updates).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func RelayRouteDelete(c *gin.Context) {

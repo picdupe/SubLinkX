@@ -64,8 +64,9 @@ func renameLegacyXPanelClients(ctx context.Context, id int, clients []models.Sub
 		}
 		target := xPanelClientIdentifier(models.Node{Name: view.NodeName}, view.RelayRouteID, view.RouteName, client.UUID)
 		applyPanelTraffic(&client, record.panelTraffic)
-		updated, err := saveRenameTraffic(client.SubscriptionID, time.Now, func(tx *gorm.DB) *gorm.DB {
+		updated, err := saveRenameTraffic(client.SubscriptionID, time.Now, func(tx *gorm.DB, quota models.SubscriptionQuota) *gorm.DB {
 			updates := panelTrafficUpdates(client)
+			addLegacyCycleBaseline(updates, quota)
 			updates["pending_email"], updates["rename_state"], updates["rename_error"] = target, renameReady, ""
 			updates["rename_traffic_id"], updates["rename_all_time"] = record.ID, record.AllTime
 			updates["rename_upload"], updates["rename_download"] = record.Up, record.Down
@@ -201,8 +202,9 @@ func completeXPanelClientRenameWithClock(ctx context.Context, binding *models.Su
 		return err
 	}
 	applyPanelTraffic(binding, record.panelTraffic)
-	updated, err := saveRenameTraffic(binding.SubscriptionID, now, func(tx *gorm.DB) *gorm.DB {
+	updated, err := saveRenameTraffic(binding.SubscriptionID, now, func(tx *gorm.DB, quota models.SubscriptionQuota) *gorm.DB {
 		updates := panelTrafficUpdates(*binding)
+		addLegacyCycleBaseline(updates, quota)
 		updates["email"], updates["pending_email"], updates["rename_state"], updates["rename_error"] = verified.Email, "", "", ""
 		updates["rename_traffic_id"], updates["rename_all_time"], updates["rename_upload"], updates["rename_download"] = 0, 0, 0, 0
 		updates["config_revision"], updates["restart_pending"] = gorm.Expr("config_revision + 1"), true
@@ -221,7 +223,7 @@ func completeXPanelClientRenameWithClock(ctx context.Context, binding *models.Su
 }
 
 // Persist the rollover and the rename sample atomically, in that order.
-func saveRenameTraffic(id int, now func() time.Time, update func(*gorm.DB) *gorm.DB) (bool, error) {
+func saveRenameTraffic(id int, now func() time.Time, update func(*gorm.DB, models.SubscriptionQuota) *gorm.DB) (bool, error) {
 	var updated bool
 	err := models.DB.Transaction(func(tx *gorm.DB) error {
 		var quota models.SubscriptionQuota
@@ -244,7 +246,7 @@ func saveRenameTraffic(id int, now func() time.Time, update func(*gorm.DB) *gorm
 				return err
 			}
 		}
-		result := update(tx)
+		result := update(tx, quota)
 		updated = result.RowsAffected == 1
 		return result.Error
 	})

@@ -140,21 +140,20 @@ func prepareXPanelProvision(ctx context.Context, sub models.Subcription, raw str
 
 func prepareMissingXPanelBindings(ctx context.Context, sub models.Subcription, existing []models.SubscriptionClientBinding) ([]models.SubscriptionClientBinding, error) {
 	type target struct {
-		node       models.Node
-		routeID    uint
-		multiplier int
-		routeName  string
+		node      models.Node
+		routeID   uint
+		routeName string
 	}
 	var targets []target
 	for _, node := range sub.Nodes {
-		targets = append(targets, target{node: node, multiplier: 1})
+		targets = append(targets, target{node: node})
 	}
 	for _, route := range sub.RelayRoutes {
 		var landing models.Node
 		if err := models.DB.First(&landing, route.LandingNodeID).Error; err != nil {
 			return nil, err
 		}
-		targets = append(targets, target{landing, route.ID, max(1, route.TrafficMultiplier), route.Name})
+		targets = append(targets, target{landing, route.ID, route.Name})
 	}
 	seen := make(map[subscriptionBindingKey]models.SubscriptionClientBinding)
 	for _, binding := range existing {
@@ -202,9 +201,9 @@ func prepareMissingXPanelBindings(ctx context.Context, sub models.Subcription, e
 			binding.Email = xPanelClientIdentifier(entry.node, entry.routeID, entry.routeName, binding.UUID)
 			binding.SourceUUID = source
 			binding.RelayRouteID = entry.routeID
-			binding.TrafficMultiplier = entry.multiplier
 			// A dedicated UUID starts with zero usage, even mid-cycle.
 			binding.ClientCycleKnown = true
+			binding.RateAccounting = true
 			clients = append(clients, binding)
 		}
 	}
