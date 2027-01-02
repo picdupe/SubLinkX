@@ -942,7 +942,7 @@ const clientradio = ref('1')
     </el-dialog>
     
     <el-dialog v-model="iplogsdialog" :title="t('subscriptions.accessLog')" width="min(1000px, 94vw)" draggable>
-      <el-table class="access-log-table" :data="IplogsList" max-height="65vh" style="width: 100%">
+      <el-table :data="IplogsList" max-height="65vh" style="width: 100%">
         <el-table-column prop="IP" label="Ip" min-width="210" />
         <el-table-column prop="Count" :label="t('subscriptions.totalVisits')" min-width="150" />
         <el-table-column prop="Addr" :label="t('subscriptions.source')" min-width="220" />
@@ -1126,20 +1126,6 @@ const clientradio = ref('1')
 </template>
 
 <style scoped>
-.access-log-table {
-  border: 1px solid var(--el-table-border-color, var(--el-border-color-lighter));
-  border-radius: var(--app-radius);
-  overflow: hidden;
-}
-
-.access-log-table :deep(.el-table__inner-wrapper::before) {
-  display: none;
-}
-
-.access-log-table :deep(.el-table__body tr:last-child > td.el-table__cell) {
-  border-bottom: 0;
-}
-
 .quota-client-table :deep(td.quota-usage-cell .cell) {
   white-space: nowrap;
 }

@@ -277,7 +277,6 @@ html.dark .el-message-box {
 	.el-pagination .el-input__wrapper,
 	.el-form-item,
 	.el-table,
-	.el-table__inner-wrapper,
 	.el-upload-dragger,
 	.el-image,
 	.el-avatar,
@@ -301,6 +300,19 @@ html.dark .el-message-box {
 .el-table {
 	--el-table-header-bg-color: #f8fafc;
 	--el-table-row-hover-bg-color: #f8fafc;
+}
+
+.el-table:not(.el-table--border) {
+	border: 1px solid var(--el-table-border-color, var(--el-border-color-lighter));
+	overflow: hidden;
+
+	.el-table__inner-wrapper::before {
+		display: none;
+	}
+
+	.el-table__body tr:last-child > td.el-table__cell {
+		border-bottom: 0;
+	}
 }
 
 .el-table th.el-table__cell {
