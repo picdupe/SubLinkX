@@ -7,3 +7,9 @@ sublink_arm64
 sublink.exe
 install.sh
 .env
+/static/
+/release/
+/package-amd64/
+/package-arm64/
+/sublink
+/sublinkX

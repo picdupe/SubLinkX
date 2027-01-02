@@ -4,7 +4,10 @@
 .env*
 db
 logs
-webs
+static
+webs/node_modules
+webs/dist
+!webs/.env.production
 README.md
 README.en-US.md
 *.sh

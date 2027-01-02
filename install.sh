@@ -484,8 +484,22 @@ if [[ "$install_method" == "source" ]] && ! find_usable_go; then
 fi
 
 if [[ "$install_method" == "source" ]]; then
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1 ||
+        ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)'; then
+        fail "$(say '源码安装需要 Node.js 24 或更高版本及 npm，请先安装。' 'Source installation requires Node.js 24 or newer and npm. Install them first.')"
+    fi
+
     say '正在克隆 %s（分支 %s）...\n' 'Cloning %s (branch %s)...\n' "$REPO_URL" "$BRANCH"
     git clone --depth 1 --branch "$BRANCH" "$REPO_URL" "$tmp_dir/source" || fail "$(say '无法克隆项目源码。' 'Unable to clone the project source.')"
+
+    say '正在构建前端资源...\n' 'Building frontend assets...\n'
+    (
+        cd "$tmp_dir/source/webs" &&
+        HUSKY=0 npm exec --yes --package=pnpm@12.18.0 -- pnpm install --frozen-lockfile &&
+        npm exec --yes --package=pnpm@12.18.0 -- pnpm build &&
+        mkdir -p ../static &&
+        cp -a dist/. ../static/
+    ) || fail "$(say '前端构建失败，请检查 npm 网络访问和上方构建输出。' 'Frontend build failed. Check npm registry access and build output above.')"
 
     say '正在为 linux/%s 编译 SubLinkX...\n' 'Building SubLinkX for linux/%s...\n' "$go_arch"
     (

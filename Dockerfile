@@ -1,7 +1,16 @@
-# Build stage
+# Frontend build
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend
+WORKDIR /app/webs
+COPY webs/ ./
+RUN npm install --global pnpm@12.18.0 \
+    && HUSKY=0 pnpm install --frozen-lockfile \
+    && pnpm build
+
+# Backend build
 FROM golang:1.22.2-alpine AS builder
 WORKDIR /app
 COPY . .
+COPY --from=frontend /app/webs/dist/ ./static/
 RUN go mod download
 RUN go build -o sublinkX
 

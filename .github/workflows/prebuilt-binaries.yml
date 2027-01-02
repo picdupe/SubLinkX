@@ -21,6 +21,23 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v5
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Build frontend
+        shell: bash
+        env:
+          HUSKY: '0'
+        run: |
+          set -euo pipefail
+          npm install --global pnpm@12.18.0
+          pnpm --dir webs install --frozen-lockfile
+          pnpm --dir webs build
+          mkdir -p static
+          cp -a webs/dist/. static/
+
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
