@@ -942,17 +942,13 @@ const clientradio = ref('1')
     </el-dialog>
     
     <el-dialog v-model="iplogsdialog" :title="t('subscriptions.accessLog')" width="min(1000px, 94vw)" draggable>
-  <template #footer>
-    <div class="dialog-footer">
-      <el-table :data="IplogsList" border style="width: 100%">
-        <el-table-column prop="IP" label="Ip" />
-        <el-table-column prop="Count" :label="t('subscriptions.totalVisits')" />
-        <el-table-column prop="Addr" :label="t('subscriptions.source')" />
-        <el-table-column prop="Date" :label="t('subscriptions.recentTime')" />
+      <el-table :data="IplogsList" border max-height="65vh" style="width: 100%">
+        <el-table-column prop="IP" label="Ip" min-width="210" />
+        <el-table-column prop="Count" :label="t('subscriptions.totalVisits')" min-width="150" />
+        <el-table-column prop="Addr" :label="t('subscriptions.source')" min-width="220" />
+        <el-table-column prop="Date" :label="t('subscriptions.recentTime')" min-width="230" />
       </el-table>
-    </div>
-  </template>
-</el-dialog>
+    </el-dialog>
     <el-dialog
     v-model="dialogVisible"
     :title="subTitle"
